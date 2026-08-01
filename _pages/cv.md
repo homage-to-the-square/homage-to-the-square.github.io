@@ -11,6 +11,7 @@ redirect_from:
 
 Education
 ======
+* **University of Chicago.** Chicago, IL. 2025-present. PhD in Statistics.
 * **Harvard University.** Cambridge, MA. 2019-2023. MA in Statistics.
 * **Harvard University.** Cambridge, MA. 2019-2023. BA in Statistics and Mathematics.
 * **John Burroughs School.** St. Louis, MO. 2013-2019.

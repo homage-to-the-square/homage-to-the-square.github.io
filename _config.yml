@@ -25,7 +25,7 @@ author:
   avatar           : "jzhou_old_headshot.jpg"
   name             : "Jason Zhou"
   pronouns         : # example: "she/her"  
-  bio              : "Incoming PhD Student of Statistics."
+  bio              : "PhD Student in Statistics."
   location         : "Chicago, IL"
   employer         : "University of Chicago"
   uri              : # URL
@@ -46,7 +46,7 @@ author:
   bitbucket        : # Username - Update with your username on the site
   codepen          : # Username
   dribbble         : # Username
-  github           : "academicpages"
+  github           : "homage-to-the-square"
   kaggle           : # Username  
   stackoverflow    : # User number or user number and name (i.e., use "1" or "1/jeff-atwood")    
 
