@@ -23,8 +23,14 @@ main:
   # - title: "Blog Posts"
   #   url: /year-archive/
     
+  - title: "Research"
+    url: /research/
+
   - title: "CV"
     url: /cv/
+
+  - title: "U of C Transit"
+    url: /transit/
     
   # - title: "CV"
   #   url: /cv-json/

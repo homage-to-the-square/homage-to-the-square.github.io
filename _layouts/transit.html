@@ -1,0 +1,19 @@
+---
+layout: default
+---
+
+{% include base_path %}
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin=""/>
+<link rel="stylesheet" href="{{ base_path }}/assets/css/transit.css"/>
+
+<div id="main" role="main" class="transit-main">
+  <article class="transit-page">
+    <h1 class="page__title">{{ page.title }}</h1>
+    {{ content }}
+  </article>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script>window.TRANSIT_DATA_URL = "{{ base_path }}/assets/transit/schedule.json";</script>
+<script src="{{ base_path }}/assets/js/transit.js"></script>

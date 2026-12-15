@@ -1,0 +1,51 @@
+---
+layout: transit
+title: "U of C Transit"
+permalink: /transit/
+---
+
+<p class="tr-lede">The fastest way between Hyde Park and downtown right now, across Metra Electric, CTA buses and trains, and UGo shuttles.</p>
+
+<div class="tr-app">
+  <section class="tr-panel">
+    <form id="tr-form" class="tr-form" autocomplete="off">
+      <label>From
+        <select id="tr-from"></select>
+      </label>
+      <button type="button" class="tr-swap" id="tr-swap" title="Swap from and to" aria-label="Swap from and to">&#8645;</button>
+      <label>To
+        <select id="tr-to"></select>
+      </label>
+      <label>Leave
+        <span class="tr-when">
+          <select id="tr-when-mode">
+            <option value="now">Now</option>
+            <option value="at">At…</option>
+          </select>
+          <input type="datetime-local" id="tr-when" hidden>
+        </span>
+      </label>
+      <p class="tr-hint">Tip: pick “Point on map”, then click the map to drop a pin.</p>
+    </form>
+
+    <div class="tr-tabs" role="tablist">
+      <button role="tab" class="tr-tab is-active" data-tab="trip" aria-selected="true">Best options</button>
+      <button role="tab" class="tr-tab" data-tab="near" aria-selected="false">Departures near start</button>
+      <button role="tab" class="tr-tab" data-tab="metra" aria-selected="false">Metra Electric</button>
+      <button role="tab" class="tr-tab" data-tab="ugo" aria-selected="false">Live vehicles</button>
+    </div>
+    <div id="tr-out" class="tr-out" aria-live="polite"><p class="tr-muted">Loading schedules…</p></div>
+  </section>
+
+  <div class="tr-map-wrap">
+    <div id="tr-map" class="tr-map"></div>
+  </div>
+</div>
+
+<p class="tr-foot">
+  Times are from the published schedules (Metra, CTA, and UChicago's Passio feed), plus live UGo shuttle positions. Trains and buses can run late, so check
+  <a href="https://www.transitchicago.com/bustracker/">CTA Bus Tracker</a>,
+  <a href="https://www.transitchicago.com/traintracker/">Train Tracker</a> or
+  <a href="https://metra.com/train-tracker">Metra Train Tracker</a> before you rely on a tight connection.
+  Not affiliated with Metra, CTA, or the University of Chicago. <span id="tr-built"></span>
+</p>
