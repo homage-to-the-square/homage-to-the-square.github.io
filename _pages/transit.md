@@ -42,10 +42,23 @@ permalink: /transit/
   </div>
 </div>
 
-<p class="tr-foot">
-  Times are from the published schedules (Metra, CTA, and UChicago's Passio feed), plus live UGo shuttle positions. Trains and buses can run late, so check
-  <a href="https://www.transitchicago.com/bustracker/">CTA Bus Tracker</a>,
-  <a href="https://www.transitchicago.com/traintracker/">Train Tracker</a> or
-  <a href="https://metra.com/train-tracker">Metra Train Tracker</a> before you rely on a tight connection.
-  Not affiliated with Metra, CTA, or the University of Chicago. <span id="tr-built"></span>
-</p>
+<div class="tr-foot">
+  <p>
+    Trips are planned from the published schedules. Live arrivals are added where they are available, but trains and buses can run late, so check
+    <a href="https://www.transitchicago.com/bustracker/">CTA Bus Tracker</a>,
+    <a href="https://www.transitchicago.com/traintracker/">CTA Train Tracker</a> or
+    <a href="https://metra.com/train-tracker">Metra Train Tracker</a> before you rely on a tight connection.
+    Not affiliated with or endorsed by the CTA, Metra or the University of Chicago. <span id="tr-built"></span>
+  </p>
+  <p class="tr-credits">
+    <b>Credits.</b>
+    Live bus and train arrivals: data provided by the Chicago Transit Authority, through the
+    <a href="https://www.transitchicago.com/developers/bustracker/">CTA Bus Tracker</a> and
+    <a href="https://www.transitchicago.com/developers/traintracker/">CTA Train Tracker</a> APIs.
+    CTA Bus Tracker is powered by BusTime&reg;, a product of Clever Devices, Inc.
+    Live data is provided as is, without any guarantee of availability or accuracy.
+    Schedules: CTA, <a href="https://metra.com/developers">Metra</a> and UChicago UGo (published by Passio) GTFS feeds; live UGo shuttle positions from Passio.
+    Map: <a href="https://leafletjs.com/">Leaflet</a>; basemap Powered by <a href="https://www.esri.com/">Esri</a> (Esri, HERE, Garmin);
+    map data &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors.
+  </p>
+</div>

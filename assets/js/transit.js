@@ -922,12 +922,17 @@
   }
 
   function initMap() {
-    map = L.map('tr-map', { zoomControl: true, preferCanvas: true }).setView([41.835, -87.605], 12);
+    // No +/- buttons: zoom with the scroll wheel, a pinch, a double click or
+    // the +/- keys. The full credits are at the bottom of the page; Esri and
+    // OpenStreetMap ask for theirs to stay visible on the map, so a one-line
+    // version stays in its corner.
+    map = L.map('tr-map', { zoomControl: false, attributionControl: false, preferCanvas: true }).setView([41.835, -87.605], 12);
+    L.control.attribution({ prefix: false, position: 'bottomright' }).addTo(map);
     // A muted basemap that follows the site's light/dark theme.
     var tileOpts = { maxZoom: 19, maxNativeZoom: 16 };
     tiles = [
       L.tileLayer(tileUrl('Base'), L.extend({
-        attribution: 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &middot; Esri, HERE, Garmin &middot; Powered by <a href="https://www.esri.com/">Esri</a>'
       }, tileOpts)).addTo(map),
       L.tileLayer(tileUrl('Reference'), tileOpts).addTo(map)
     ];
