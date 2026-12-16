@@ -243,3 +243,5 @@ html[data-theme="dark"] .tr-layers legend { color: #bbb; }
 html[data-theme="dark"] .tr-layer { background: #333; border-color: #666; color: #f0f0f0; }
 html[data-theme="dark"] .tr-layer:has(input:not(:checked)) { color: #aaa; }
 html[data-theme="dark"] .tr-layer input { accent-color: #e08a8a; }
+/* Phones: keep the map uncluttered; the settings row is for larger screens. */
+@media (max-width: 600px) { .tr-layers { display: none; } }
