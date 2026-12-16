@@ -797,7 +797,8 @@
     if (!r.groups.length) {
       html += '<p class="tr-muted">' + (r.walk <= MAX_WALK_ONLY_S ? 'No ride beats walking' : 'No trips found') + ' in the next ' + HORIZON_S / 3600 + ' hours.</p>';
     } else {
-      html += '<p class="tr-muted tr-tip">' + (state.focus ? 'Showing only the selected trip on the map. Click it again (or “Show all lines”) to see every line.'
+      html += '<p class="tr-muted tr-tip">' + (!networkOn() ? 'Click an option to see it on the map.'
+        : state.focus ? 'Showing only the selected trip on the map. Click it again (or “Show all lines”) to see every line.'
         : 'Click an option to show just that trip on the map.') + '</p>';
     }
     r.groups.forEach(function (g, k) {
@@ -960,9 +961,9 @@
     // Every line and stop goes in one pane, so a selected trip can hide them all.
     map.createPane('network').style.zIndex = 350;
 
-    // Only the trains are on by default; buses and shuttles can be turned on
-    // in "Show on map" under the map.
-    var groups = { metra: ['Metra', true], rail: ['CTA trains', true], ugo: ['UGo shuttle routes', false], bus: ['CTA bus routes', false] };
+    // The map starts empty, so it is easy to click a start and a destination;
+    // lines and stops can be turned on in "Show on map" under the map.
+    var groups = { metra: ['Metra', false], rail: ['CTA trains', false], ugo: ['UGo shuttle routes', false], bus: ['CTA bus routes', false] };
     Object.keys(groups).forEach(function (k) { layers[k] = L.layerGroup(); if (groups[k][1]) layers[k].addTo(map); });
     var smallStops = { bus: L.layerGroup(), ugo: L.layerGroup() };
     var modeKey = function (r) { return r.agency === 'metra' ? 'metra' : r.agency === 'ugo' ? 'ugo' : r.mode === 'rail' ? 'rail' : 'bus'; };
@@ -1006,8 +1007,9 @@
     };
     map.on('zoomend', syncStops);
 
-    // Live UGo shuttles on by default; live CTA buses can be turned on below.
-    busLayer = L.layerGroup().addTo(map);
+    // Live vehicles are off by default too; the selected trip's own vehicles
+    // (focusBusLayer) still show.
+    busLayer = L.layerGroup();
     ctaBusLayer = L.layerGroup();
     focusBusLayer = L.layerGroup().addTo(map);   // the selected trip's vehicles
 
@@ -1037,6 +1039,8 @@
         if (!x) return;
         if (e.target.checked) x.layer.addTo(map); else x.layer.remove();
         syncStops();
+        applyFocus();
+        if (state.tab === 'trip') render();
         var keep = {};
         shown.forEach(function (y) { keep[y.id] = map.hasLayer(y.layer); });
         try { localStorage.setItem(STORE + '-layers', JSON.stringify(keep)); } catch (err) { /* private mode */ }
@@ -1209,12 +1213,17 @@
     state.focus = on;
     render();
   }
+  // Whether any lines or stops are turned on in "Show on map".
+  function networkOn() {
+    return !!map && ['metra', 'rail', 'bus', 'ugo'].some(function (k) { return layers[k] && map.hasLayer(layers[k]); });
+  }
   function applyFocus() {
     if (!map) return;
     var f = focused();
     map.getPane('network').style.display = f ? 'none' : '';
     var el = focusCtl && focusCtl.getContainer();
-    if (el) el.style.display = f ? '' : 'none';
+    // "Show all lines" only means something when some lines are turned on.
+    if (el) el.style.display = f && networkOn() ? '' : 'none';
     drawBuses();
   }
 
