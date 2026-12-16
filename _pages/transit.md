@@ -39,6 +39,7 @@ permalink: /transit/
 
   <div class="tr-map-wrap">
     <div id="tr-map" class="tr-map"></div>
+    <fieldset id="tr-layers" class="tr-layers"><legend>Show on map</legend></fieldset>
   </div>
 </div>
 

@@ -229,3 +229,17 @@ html[data-theme="dark"] .tr-map .leaflet-control-attribution { background: rgba(
 html[data-theme="dark"] .tr-map .leaflet-control-attribution a { color: inherit; text-decoration-color: rgba(255,255,255,.3); }
 .tr-foot p { margin: 0 0 0.5rem; }
 .tr-credits { line-height: 1.5; }
+
+/* "Show on map" settings under the map */
+.tr-layers { display: flex; flex-wrap: wrap; gap: 0.35rem 0.5rem; align-items: center; margin: 0.5rem 0 0; padding: 0; border: 0; font-size: 0.75rem; }
+.tr-layers legend { float: left; margin-right: 0.25rem; padding: 0; color: #666; font-weight: 600; }
+.tr-layer { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.2rem 0.6rem 0.2rem 0.4rem; border: 1px solid #d0d0d0; border-radius: 999px; background: #fff; cursor: pointer; user-select: none; white-space: nowrap; }
+.tr-layer input { margin: 0; accent-color: #800000; }
+.tr-layer-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+.tr-layer:has(input:not(:checked)) { color: #777; }
+.tr-layer:has(input:not(:checked)) .tr-layer-dot { opacity: 0.35; }
+.tr-layer:has(input:focus-visible) { outline: 2px solid #800000; outline-offset: 1px; }
+html[data-theme="dark"] .tr-layers legend { color: #bbb; }
+html[data-theme="dark"] .tr-layer { background: #333; border-color: #666; color: #f0f0f0; }
+html[data-theme="dark"] .tr-layer:has(input:not(:checked)) { color: #aaa; }
+html[data-theme="dark"] .tr-layer input { accent-color: #e08a8a; }

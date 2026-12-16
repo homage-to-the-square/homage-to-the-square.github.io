@@ -959,8 +959,9 @@
     // Every line and stop goes in one pane, so a selected trip can hide them all.
     map.createPane('network').style.zIndex = 350;
 
-    // Only the trains are on by default; buses and shuttles are in the layer menu.
-    var groups = { metra: ['Metra Electric', true], rail: ['CTA trains', true], ugo: ['UGo shuttle routes', false], bus: ['CTA bus routes', false] };
+    // Only the trains are on by default; buses and shuttles can be turned on
+    // in "Show on map" under the map.
+    var groups = { metra: ['Metra', true], rail: ['CTA trains', true], ugo: ['UGo shuttle routes', false], bus: ['CTA bus routes', false] };
     Object.keys(groups).forEach(function (k) { layers[k] = L.layerGroup(); if (groups[k][1]) layers[k].addTo(map); });
     var smallStops = { bus: L.layerGroup(), ugo: L.layerGroup() };
     var modeKey = function (r) { return r.agency === 'metra' ? 'metra' : r.agency === 'ugo' ? 'ugo' : r.mode === 'rail' ? 'rail' : 'bus'; };
@@ -1002,17 +1003,45 @@
         if (map.getZoom() >= 15 && map.hasLayer(layers[k])) smallStops[k].addTo(map); else smallStops[k].remove();
       });
     };
-    map.on('zoomend overlayadd overlayremove', syncStops);
+    map.on('zoomend', syncStops);
 
-    // Live UGo shuttles on by default; live CTA buses are in the layer menu.
+    // Live UGo shuttles on by default; live CTA buses can be turned on below.
     busLayer = L.layerGroup().addTo(map);
     ctaBusLayer = L.layerGroup();
     focusBusLayer = L.layerGroup().addTo(map);   // the selected trip's vehicles
-    var overlays = {};
-    Object.keys(groups).forEach(function (k) { overlays[groups[k][0]] = layers[k]; });
-    overlays['Live UGo shuttles'] = busLayer;
-    overlays['Live CTA buses'] = ctaBusLayer;
-    L.control.layers(null, overlays, { collapsed: true }).addTo(map);
+
+    // "Show on map" checkboxes under the map, remembered in this browser.
+    var shown = [
+      { id: 'metra', label: groups.metra[0], layer: layers.metra, color: '#EB5C00' },
+      { id: 'rail', label: groups.rail[0], layer: layers.rail, color: '#c60c30' },
+      { id: 'bus', label: groups.bus[0], layer: layers.bus, color: '#5b6b7b' },
+      { id: 'ugo', label: groups.ugo[0], layer: layers.ugo, color: '#800000' },
+      { id: 'live-ugo', label: 'Live UGo shuttles', layer: busLayer, color: '#1f6f3a' },
+      { id: 'live-cta', label: 'Live CTA buses', layer: ctaBusLayer, color: '#0b5fa5' }
+    ];
+    var savedLayers = {};
+    try { savedLayers = JSON.parse(localStorage.getItem(STORE + '-layers')) || {}; } catch (e) { /* private mode */ }
+    shown.forEach(function (x) {
+      if (savedLayers[x.id] === true) x.layer.addTo(map);
+      else if (savedLayers[x.id] === false) x.layer.remove();
+    });
+    var box = $('tr-layers');
+    if (box) {
+      box.insertAdjacentHTML('beforeend', shown.map(function (x) {
+        return '<label class="tr-layer"><input type="checkbox" data-id="' + x.id + '"' + (map.hasLayer(x.layer) ? ' checked' : '') + '>' +
+          '<span class="tr-layer-dot" style="background:' + x.color + '"></span>' + esc(x.label) + '</label>';
+      }).join(''));
+      box.addEventListener('change', function (e) {
+        var x = shown.find(function (y) { return y.id === e.target.getAttribute('data-id'); });
+        if (!x) return;
+        if (e.target.checked) x.layer.addTo(map); else x.layer.remove();
+        syncStops();
+        var keep = {};
+        shown.forEach(function (y) { keep[y.id] = map.hasLayer(y.layer); });
+        try { localStorage.setItem(STORE + '-layers', JSON.stringify(keep)); } catch (err) { /* private mode */ }
+      });
+    }
+    syncStops();
 
     // "Show all lines" button, visible while a single trip is shown.
     var FocusCtl = L.Control.extend({
