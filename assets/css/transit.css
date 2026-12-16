@@ -163,3 +163,26 @@ html[data-theme="dark"] .leaflet-control-attribution a { color: #8fd3e8; }
 html[data-theme="dark"] .leaflet-tooltip { background: #2f2f2f; color: #f0f0f0; border-color: #666; }
 html[data-theme="dark"] .leaflet-container { background: #262626; }
 .tr-board td.t .tr-rt { display: inline-block; white-space: normal; max-width: 15em; }
+
+/* Map click: "Start here" / "Go here" */
+.tr-pick-pop .leaflet-popup-content-wrapper { border-radius: 10px; }
+.tr-pick-pop .leaflet-popup-content { margin: 10px 12px; }
+.tr-pick-where { font-size: 0.72rem; line-height: 1.35; color: #555; margin-bottom: 0.5rem; max-width: 17rem; }
+.tr-pick-btns { display: flex; gap: 0.4rem; }
+.tr-pick-btn {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem;
+  padding: 0.4rem 0.7rem; border: 1px solid #c9c9c9; border-radius: 999px; background: #fff;
+  color: #222; font: inherit; font-size: 0.78rem; font-weight: 600; white-space: nowrap; cursor: pointer;
+  transition: background-color 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+.tr-pick-btn:hover, .tr-pick-btn:focus-visible { border-color: var(--c); box-shadow: 0 0 0 1px var(--c) inset; outline: none; }
+.tr-pick-btn:active { background: #f2f2f2; }
+.tr-pick-dot {
+  flex: none; width: 18px; height: 18px; border-radius: 50%; background: var(--c);
+  border: 2px solid #fff; box-shadow: 0 0 2px rgba(0,0,0,.5);
+  color: #fff; font: 700 10px/14px sans-serif; text-align: center;
+}
+html[data-theme="dark"] .tr-pick-where { color: #c8c8c8; }
+html[data-theme="dark"] .tr-pick-btn { background: #3a3a3a; color: #f2f2f2; border-color: #666; }
+html[data-theme="dark"] .tr-pick-btn:hover, html[data-theme="dark"] .tr-pick-btn:focus-visible { border-color: #e6e6e6; box-shadow: 0 0 0 1px #e6e6e6 inset; }
+html[data-theme="dark"] .tr-pick-btn:active { background: #444; }

@@ -28,24 +28,16 @@
   var STORE = 'uoc-transit-v1';
 
   var PLACES = [
-    { group: 'Hyde Park', id: 'quad', name: 'Main Quad (Reynolds Club)', lat: 41.79126, lon: -87.59864 },
     { group: 'Hyde Park', id: 'upc', name: 'UPC (University Park Condos, 55th St)', lat: 41.79530, lon: -87.58930 },
     { group: 'Hyde Park', id: 'jones', name: 'Statistics (Jones Lab)', lat: 41.79020, lon: -87.60037 },
-    { group: 'Hyde Park', id: 'reg', name: 'Regenstein Library', lat: 41.79210, lon: -87.59993 },
     { group: 'Hyde Park', id: 'ratner', name: 'Ratner Athletics Center', lat: 41.79430, lon: -87.60150 },
     { group: 'Hyde Park', id: 'booth', name: 'Booth (Harper Center)', lat: 41.78912, lon: -87.59563 },
-    { group: 'Hyde Park', id: 'ucmc', name: 'UChicago Medicine', lat: 41.78860, lon: -87.60430 },
     { group: 'Hyde Park', id: 'logan', name: 'Logan Center for the Arts', lat: 41.78540, lon: -87.60380 },
-    { group: 'Hyde Park', id: 'woodlawn', name: 'Woodlawn Commons (61st & Ellis)', lat: 41.78440, lon: -87.60120 },
-    { group: 'Hyde Park', id: 'harper', name: 'Harper Court (53rd St)', lat: 41.79970, lon: -87.58850 },
-    { group: 'Hyde Park', id: 'msi', name: 'Museum of Science & Industry', lat: 41.79060, lon: -87.58310 },
     { group: 'Hyde Park', id: 'point', name: 'Promontory Point', lat: 41.79530, lon: -87.57760 },
     { group: 'Downtown', id: 'loop', name: 'The Loop (Millennium Park)', lat: 41.88260, lon: -87.62260 },
-    { group: 'Downtown', id: 'gleacher', name: 'Gleacher Center', lat: 41.88930, lon: -87.62190 },
     { group: 'Downtown', id: 'magmile', name: 'Magnificent Mile (Michigan & Chicago)', lat: 41.89680, lon: -87.62440 },
     { group: 'Downtown', id: 'union', name: 'Union Station', lat: 41.87860, lon: -87.64030 },
     { group: 'Downtown', id: 'ogilvie', name: 'Ogilvie Transportation Center', lat: 41.88260, lon: -87.64060 },
-    { group: 'Downtown', id: 'museum', name: 'Museum Campus (Field Museum)', lat: 41.86630, lon: -87.61700 },
     { group: 'Downtown', id: 'navy', name: 'Navy Pier', lat: 41.89170, lon: -87.60860 }
   ];
 
@@ -1001,21 +993,48 @@
 
     map.on('click', function (e) {
       if (state.pick) {
-        setPoint(state.pick, { id: 'map', name: 'Point on map', lat: e.latlng.lat, lon: e.latlng.lng });
+        setPoint(state.pick, mapPoint(e.latlng.lat, e.latlng.lng));
         state.pick = null;
         return;
       }
+      var near = nearestStop(e.latlng.lat, e.latlng.lng), pt = mapPoint(e.latlng.lat, e.latlng.lng, near);
       var div = document.createElement('div');
-      div.innerHTML = '<button type="button" data-k="from">Start here</button> <button type="button" data-k="to">Go here</button>';
-      var pop = L.popup().setLatLng(e.latlng).setContent(div).openOn(map);
+      div.innerHTML = '<div class="tr-pick-where">' + pickWhere(near) + '</div><div class="tr-pick-btns">' +
+        pickBtn('from', 'A', '#1f6f3a', 'Start here') + pickBtn('to', 'B', '#800000', 'Go here') + '</div>';
+      var pop = L.popup({ className: 'tr-pick-pop', closeButton: false, minWidth: 200, autoPanPadding: [20, 20] })
+        .setLatLng(e.latlng).setContent(div).openOn(map);
       Array.prototype.forEach.call(div.querySelectorAll('button'), function (b) {
         b.addEventListener('click', function () {
-          setPoint(b.getAttribute('data-k'), { id: 'map', name: 'Point on map', lat: e.latlng.lat, lon: e.latlng.lng });
+          setPoint(b.getAttribute('data-k'), pt);
           map.closePopup(pop);
         });
       });
     });
     applyFocus();
+  }
+
+  // A clicked or dragged-to point, named after the nearest stop.
+  function mapPoint(lat, lon, near) {
+    near = near || nearestStop(lat, lon);
+    return { id: 'map', name: near ? 'Map point near ' + stopName(near.si) : 'Point on map', lat: lat, lon: lon };
+  }
+  function nearestStop(lat, lon) {
+    var best = null;
+    D.stops.forEach(function (st, si) {
+      var m = meters(lat, lon, st[1], st[2]);
+      if (!best || m < best.m) best = { si: si, m: m };
+    });
+    return best;
+  }
+  function pickWhere(n) {
+    if (!n) return 'This spot';
+    var mins = Math.max(1, Math.round(n.m * DETOUR / WALK_MPS / 60));
+    if (mins * 60 > MAX_WALK_S) return 'No stop within a ' + MAX_WALK_S / 60 + '-minute walk of here, so trips from here may not be found.';
+    return 'Nearest stop: <b>' + esc(stopName(n.si)) + '</b>, about ' + mins + ' min walk.';
+  }
+  function pickBtn(k, letter, color, label) {
+    return '<button type="button" class="tr-pick-btn" data-k="' + k + '" style="--c:' + color + '">' +
+      '<span class="tr-pick-dot" aria-hidden="true">' + letter + '</span>' + label + '</button>';
   }
 
   function stopPopup(si) {
@@ -1054,7 +1073,7 @@
         .addTo(map)
         .on('dragend', function (e) {
           var ll = e.target.getLatLng();
-          setPoint(k, { id: 'map', name: 'Point on map', lat: ll.lat, lon: ll.lng });
+          setPoint(k, mapPoint(ll.lat, ll.lng));
         });
     });
   }
@@ -1231,7 +1250,8 @@
     var sel = $('tr-' + k);
     if (pt && pt.id === 'map') {
       var opt = sel.querySelector('option[value="map"]');
-      opt.textContent = 'Point on map (' + pt.lat.toFixed(4) + ', ' + pt.lon.toFixed(4) + ')';
+      opt.textContent = pt.name && pt.name !== 'Point on map' ? pt.name :
+        'Point on map (' + pt.lat.toFixed(4) + ', ' + pt.lon.toFixed(4) + ')';
     }
     if (pt) sel.value = pt.id;
     state.selected = 0;
@@ -1313,8 +1333,10 @@
         initMap();
         var saved = load();
         var byId = function (id) { return PLACES.find(function (p) { return p.id === id; }); };
-        setPoint('from', saved.from && saved.from.id !== 'geo' ? saved.from : byId('quad'), true);
-        setPoint('to', saved.to && saved.to.id !== 'geo' ? saved.to : byId('loop'), true);
+        // A saved map point, or a saved place still on the list; otherwise the default.
+        var usable = function (pt) { return pt && isFinite(pt.lat) && isFinite(pt.lon) && (pt.id === 'map' || byId(pt.id)); };
+        setPoint('from', usable(saved.from) ? saved.from : byId('jones'), true);
+        setPoint('to', usable(saved.to) ? saved.to : byId('loop'), true);
         fitPins();
         render();
         pollLive();
