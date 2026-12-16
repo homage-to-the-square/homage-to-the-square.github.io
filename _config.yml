@@ -358,4 +358,4 @@ compress_html:
 
 # U of C Transit page: URL of the live-arrivals Cloudflare Worker
 # (workers/transit-live/README.md). Leave empty for schedules only.
-transit_live_url         : ""
+transit_live_url         : "https://transit-live.chessjasz.workers.dev"
