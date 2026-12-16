@@ -410,8 +410,9 @@
 
   // UGo schedules in the feed ignore breaks, so lean on the live tracker:
   // a shuttle route with no tracked bus in the next hour is marked off.
+  // Only a recent tracker answer counts; without one, trust the schedule.
   function liveStatus(route, wait) {
-    if (!state.live.ok || route.mode === 'rail') return 'sched';
+    if (!liveFresh() || route.mode === 'rail') return 'sched';
     var n = state.live.byRoute[route.agency + ':' + norm(route.long)] || 0;
     if (n > 0) return route.agency === 'ugo' ? 'live' : 'live-cta';
     return route.agency === 'ugo' && wait < 3600 ? 'off' : 'sched';
@@ -460,6 +461,11 @@
   // fetched on demand, at most every RT_TTL_MS, and only for "Leave: Now".
 
   function liveOn() { return !!LIVE_URL && isNow() && D && D.stops[0] && D.stops[0].length > 4; }
+
+  // The UGo tracker's last answer, if it is recent enough to act on. After a
+  // run of failed polls the old answer is no longer used for planning or the map.
+  var LIVE_STALE_MS = 3 * 60000;
+  function liveFresh() { return state.live.ok && Date.now() - (state.live.okAt || 0) < LIVE_STALE_MS; }
 
   // Each feed (CTA bus, CTA train, Metra) fails on its own: a failed request
   // leaves its stops schedule-only, keeps a recent answer for up to RT_KEEP_MS,
@@ -783,7 +789,7 @@
     html += '<div class="tr-opt tr-opt-walk"><div class="tr-opt-head"><span><span class="tr-tag" style="background:#555;color:#fff">Walk</span></span>' +
       '<span><span class="tr-opt-arr">' + fmtTime(r.T + r.walk) + '</span> <span class="tr-opt-dur">' + fmtMin(r.walk) + '</span></span></div>' +
       '<div class="tr-opt-body">Walk the whole way (about ' + (meters(state.from.lat, state.from.lon, state.to.lat, state.to.lon) * DETOUR / 1609).toFixed(1) + ' mi).</div></div>';
-    if (state.live.err) html += '<p class="tr-warn">Live UGo tracker unavailable, so shuttle times are schedule-only.</p>';
+    if (state.live.err && !liveFresh()) html += '<p class="tr-warn">Live UGo tracker unavailable, so shuttle times are schedule-only.</p>';
     return html + rtNotes();
   }
 
@@ -862,7 +868,9 @@
     if (L.err && !L.ok) return '<p class="tr-warn">Couldn’t reach the UGo live tracker (' + esc(L.err) + ').</p>';
     if (!L.ok) return '<p class="tr-muted">Loading live shuttle positions…</p>';
     var names = Object.keys(L.named);
-    var html = '<div class="tr-board"><p class="tr-muted">Updated ' + L.at + '. Refreshes every ' + LIVE_POLL_MS / 1000 + ' s.</p>';
+    var html = '<div class="tr-board">' + (liveFresh() ? '' : '<p class="tr-warn">The UGo tracker has not answered since ' + L.at +
+      (L.err ? ' (' + esc(L.err) + ')' : '') + ', so this list is out of date and the map shows no shuttles.</p>') +
+      '<p class="tr-muted">Updated ' + L.at + '. Refreshes every ' + LIVE_POLL_MS / 1000 + ' s.</p>';
     [['UGo shuttles', false], ['CTA buses', true]].forEach(function (sec) {
       var list = names.filter(function (n) { return L.named[n].cta === sec[1]; }).sort();
       html += '<h3>' + sec[0] + '</h3>';
@@ -1140,10 +1148,12 @@
   function pollLive() {
     if (document.hidden) return;
     var body = 'json=' + encodeURIComponent(JSON.stringify({ s0: PASSIO_SYSTEM, sA: 1 }));
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = ctl && setTimeout(function () { ctl.abort(); }, RT_TIMEOUT_MS);
     fetch(PASSIO + '?getBuses=2', {
-      method: 'POST', body: body,
+      method: 'POST', body: body, signal: ctl ? ctl.signal : undefined,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
-    }).then(function (r) { return r.json(); }).then(function (j) {
+    }).then(function (r) { clearTimeout(timer); return r.json(); }).then(function (j) {
       var buses = [];
       Object.keys(j.buses || {}).forEach(function (k) {
         (j.buses[k] || []).forEach(function (b) {
@@ -1170,11 +1180,12 @@
         named[label] = named[label] || { count: 0, color: b.ctaRoute ? b.ctaRoute.color : (b.color || '#800000'), cta: b.cta };
         named[label].count++;
       });
-      state.live = { ok: true, buses: buses, byRoute: byRoute, named: named, at: fmtTime(chicagoNow().t), err: null };
+      state.live = { ok: true, okAt: Date.now(), buses: buses, byRoute: byRoute, named: named, at: fmtTime(chicagoNow().t), err: null };
       soft(render);
     }).catch(function (e) {
-      state.live.err = (e && e.message) || 'network error';
-      if (state.tab === 'ugo') render();
+      clearTimeout(timer);
+      state.live.err = e && e.name === 'AbortError' ? 'no answer in time' : (e && e.message) || 'network error';
+      if (state.tab === 'ugo') soft(render);
     });
   }
 
@@ -1188,6 +1199,7 @@
       only = {};
       state.results[state.selected].routes.forEach(function (r) { only[r.id] = 1; });
     }
+    if (!liveFresh()) return;   // old positions would mislead
     (state.live.buses || []).forEach(function (b) { soft(function () { drawBus(b, only); }); });
   }
   function drawBus(b, only) {
