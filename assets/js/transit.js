@@ -540,14 +540,14 @@
   }
   function epochSecs(e) { return chicagoNow().t + (e - Date.now() / 1000); }
 
-  // Live predictions for a CTA stop: [{rt, des, secs, dly}] or null.
+  // Live predictions for a CTA stop: [{rt, des, secs, dly, sch, app}] or null.
   function ctaPreds(route, si) {
     var id = String(D.stops[si][4]);
     if (route.mode !== 'rail') return busGet(id);
     return rtGet('cta-train:' + id, '/cta/train?stop=' + encodeURIComponent(id), ctaParse);
   }
   function ctaParse(j) {
-    return (j.prd || []).map(function (x) { return { rt: x.rt, des: x.des, secs: wallSecs(x.t), dly: x.dly }; })
+    return (j.prd || []).map(function (x) { return { rt: x.rt, des: x.des, secs: wallSecs(x.t), dly: x.dly, sch: x.sch, app: x.app }; })
       .filter(function (x) { return x.secs != null; })
       .sort(function (a, b) { return a.secs - b.secs; });
   }
@@ -602,7 +602,10 @@
     var what = route.mode === 'rail' ? 'trains' : 'buses';
     if (!mine.length) return '<span class="tr-rt none">Live: no ' + what + ' predicted at this stop</span>';
     return '<span class="tr-rt' + (mine[0].dly ? ' late' : '') + '">Live ' + routeShort(route) + ' at ' + esc(stopName(si)) + ': ' +
-      mine.map(function (x) { return fmtWait(x.secs - now) + (x.dly ? ' (delayed)' : ''); }).join(', ') + '</span>';
+      mine.map(function (x) {
+        // app: Train Tracker says "Due"; sch: a timetable time, not tracked live.
+        return (x.app ? 'due' : fmtWait(x.secs - now)) + (x.dly ? ' (delayed)' : x.sch ? ' (scheduled)' : '');
+      }).join(', ') + '</span>';
   }
 
   // -------------------------------------------------------------- render --

@@ -121,10 +121,18 @@ async function ctaTrain(url, env) {
   const j = await cached('https://lapi.transitchicago.com/api/1.0/ttarrivals.aspx?outputType=JSON&key=' +
     encodeURIComponent(env.CTA_TRAIN_KEY) + '&stpid=' + stop);
   const tt = j.ctatt || {};
-  if (tt.errCd && tt.errCd !== '0') throw new Error('CTA: ' + tt.errNm);
+  // errCd 0 is OK; others: 101 bad key, 102 daily limit, 108 bad stop, ...
+  if (tt.errCd != null && String(tt.errCd) !== '0') throw new Error('CTA Train Tracker: ' + (tt.errNm || 'error ' + tt.errCd));
+  const flag = (v) => String(v) === '1';
+  const eta = Array.isArray(tt.eta) ? tt.eta : tt.eta ? [tt.eta] : [];
   return {
     at: Date.now(),
-    prd: (tt.eta || []).map((e) => ({ rt: e.rt, des: e.destNm, t: e.arrT, dly: e.isDly === '1', sch: e.isSch === '1' })),
+    prd: eta
+      // isSch + isFlt: a schedule-based time CTA thinks can no longer be met
+      // (that train never left its terminal), so not worth showing.
+      .filter((e) => !(flag(e.isSch) && flag(e.isFlt)))
+      // isApp: Train Tracker shows "Due" for this train.
+      .map((e) => ({ rt: e.rt, des: e.destNm, t: e.arrT, dly: flag(e.isDly), sch: flag(e.isSch), app: flag(e.isApp) })),
   };
 }
 
