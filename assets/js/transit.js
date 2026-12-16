@@ -34,18 +34,16 @@
     { group: 'Hyde Park', id: 'ratner', name: 'Ratner Athletics Center', lat: 41.79430, lon: -87.60150 },
     { group: 'Hyde Park', id: 'booth', name: 'Booth (Harper Center)', lat: 41.78912, lon: -87.59563 },
     { group: 'Hyde Park', id: 'logan', name: 'Logan Center for the Arts', lat: 41.78540, lon: -87.60380 },
-    { group: 'Hyde Park', id: 'point', name: 'Promontory Point', lat: 41.79530, lon: -87.57760 },
+    { group: 'Hyde Park', id: 'dsi', name: 'Data Science Institute (Suzuki Center)', lat: 41.79570, lon: -87.59870 },
     { group: 'Downtown', id: 'loop', name: 'The Loop (Millennium Park)', lat: 41.88260, lon: -87.62260 },
     { group: 'Downtown', id: 'magmile', name: 'Magnificent Mile (Michigan & Chicago)', lat: 41.89680, lon: -87.62440 },
     { group: 'Downtown', id: 'union', name: 'Union Station', lat: 41.87860, lon: -87.64030 },
-    { group: 'Downtown', id: 'ogilvie', name: 'Ogilvie Transportation Center', lat: 41.88260, lon: -87.64060 },
     { group: 'Downtown', id: 'navy', name: 'Navy Pier', lat: 41.89170, lon: -87.60860 }
   ];
 
   var D = null;              // schedule data
   var state = {
     from: null, to: null,    // {id, name, lat, lon}
-    pick: null,              // 'from' | 'to' while waiting for a map click
     tab: 'trip',
     selected: 0,
     selKey: null,            // identifies the selected option across re-plans
@@ -1031,11 +1029,6 @@
     focusCtl = new FocusCtl().addTo(map);
 
     map.on('click', function (e) {
-      if (state.pick) {
-        setPoint(state.pick, mapPoint(e.latlng.lat, e.latlng.lng));
-        state.pick = null;
-        return;
-      }
       var near = nearestStop(e.latlng.lat, e.latlng.lng), pt = mapPoint(e.latlng.lat, e.latlng.lng, near);
       var div = document.createElement('div');
       div.innerHTML = '<div class="tr-pick-where">' + pickWhere(near) + '</div><div class="tr-pick-btns">' +
@@ -1278,7 +1271,7 @@
   // ---------------------------------------------------------------- form --
 
   function fillSelect(sel) {
-    var html = '<option value="geo">📍 My location</option><option value="map">Point on map (click the map)</option>';
+    var html = '<option value="geo">📍 My location</option>';
     ['Hyde Park', 'Downtown'].forEach(function (g) {
       html += '<optgroup label="' + g + '">' + PLACES.filter(function (p) { return p.group === g; })
         .map(function (p) { return '<option value="' + p.id + '">' + esc(p.name) + '</option>'; }).join('') + '</optgroup>';
@@ -1289,10 +1282,20 @@
   function setPoint(k, pt, quiet) {
     state[k] = pt;
     var sel = $('tr-' + k);
+    // A point picked on the map is listed (right after "My location") only
+    // while it is the chosen one.
+    var opt = sel.querySelector('option[value="map"]');
     if (pt && pt.id === 'map') {
-      var opt = sel.querySelector('option[value="map"]');
+      if (!opt) {
+        opt = document.createElement('option');
+        opt.value = 'map';
+        var geo = sel.querySelector('option[value="geo"]');
+        if (geo) geo.after(opt); else sel.prepend(opt);
+      }
       opt.textContent = pt.name && pt.name !== 'Point on map' ? pt.name :
         'Point on map (' + pt.lat.toFixed(4) + ', ' + pt.lon.toFixed(4) + ')';
+    } else if (opt) {
+      opt.remove();
     }
     if (pt) sel.value = pt.id;
     state.selected = 0;
@@ -1313,11 +1316,6 @@
       }, function (err) {
         alert('Could not get your location: ' + err.message);
       }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 });
-      return;
-    }
-    if (v === 'map') {
-      state.pick = k;
-      $('tr-out').insertAdjacentHTML('afterbegin', '<p class="tr-warn">Click the map to set your ' + (k === 'from' ? 'start' : 'destination') + '.</p>');
       return;
     }
     var p = PLACES.find(function (x) { return x.id === v; });

@@ -25,7 +25,7 @@ permalink: /transit/
           <input type="datetime-local" id="tr-when" hidden>
         </span>
       </label>
-      <p class="tr-hint">Tip: pick “Point on map”, then click the map to drop a pin.</p>
+      <p class="tr-hint">Tip: click anywhere on the map to start or end a trip there.</p>
     </form>
 
     <div class="tr-tabs" role="tablist">
