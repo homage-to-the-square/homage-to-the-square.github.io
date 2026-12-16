@@ -19,6 +19,7 @@
   var MAX_XFER_OPTS = 4;       // transfer trips to list
   var XFER_WORTH_S = 5 * 60;   // a transfer must save this much to be listed
   var MAX_WALK_ONLY_S = 30 * 60; // offer "walk the whole way" only up to this
+  var PHONE_MQ = '(max-width: 600px)'; // matches the phone rule in transit.css
   var PASSIO = 'https://passiogo.com/mapGetData.php';
   var PASSIO_SYSTEM = '1068';  // University of Chicago
   var LIVE_POLL_MS = 45000;    // CTA and Metra update about every 30 s
@@ -1388,6 +1389,17 @@
         render();
       });
     });
+    // Phones show only "Best options" (the tab row is hidden by CSS there);
+    // if the screen becomes phone-sized on another tab, go back to it.
+    var phone = window.matchMedia ? window.matchMedia(PHONE_MQ) : null;
+    var toTrip = function () {
+      if (!phone || !phone.matches || state.tab === 'trip') return;
+      var t = document.querySelector('.tr-tab[data-tab="trip"]');
+      if (t) t.click();
+    };
+    if (phone) {
+      if (phone.addEventListener) phone.addEventListener('change', toTrip); else if (phone.addListener) phone.addListener(toTrip);
+    }
   }
 
   function start() {

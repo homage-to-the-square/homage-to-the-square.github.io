@@ -243,5 +243,7 @@ html[data-theme="dark"] .tr-layers legend { color: #bbb; }
 html[data-theme="dark"] .tr-layer { background: #333; border-color: #666; color: #f0f0f0; }
 html[data-theme="dark"] .tr-layer:has(input:not(:checked)) { color: #aaa; }
 html[data-theme="dark"] .tr-layer input { accent-color: #e08a8a; }
-/* Phones: keep the map uncluttered; the settings row is for larger screens. */
-@media (max-width: 600px) { .tr-layers { display: none; } }
+/* Phones: keep it simple: the map, the form and "Best options" only. The
+   settings row and the other tabs are for larger screens (PHONE_MQ in
+   transit.js must match this width). */
+@media (max-width: 600px) { .tr-layers, .tr-tabs { display: none; } }

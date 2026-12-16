@@ -25,7 +25,7 @@ permalink: /transit/
           <input type="datetime-local" id="tr-when" hidden>
         </span>
       </label>
-      <p class="tr-hint">Tip: click anywhere on the map to start or end a trip there.</p>
+      <p class="tr-hint">Tip: click or tap anywhere on the map to start or end a trip there.</p>
     </form>
 
     <div class="tr-tabs" role="tablist">
