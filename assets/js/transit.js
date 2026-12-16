@@ -20,8 +20,10 @@
   var XFER_WORTH_S = 5 * 60;   // a transfer must save this much to be listed
   var PASSIO = 'https://passiogo.com/mapGetData.php';
   var PASSIO_SYSTEM = '1068';  // University of Chicago
-  var LIVE_POLL_MS = 30000;
-  var RT_TTL_MS = 30000;       // live arrivals: refetch a stop at most this often
+  var LIVE_POLL_MS = 45000;    // CTA and Metra update about every 30 s
+  // Live arrivals: refetch a stop at most this often. A little under
+  // LIVE_POLL_MS, so the answer from one tick counts as old by the next.
+  var RT_TTL_MS = LIVE_POLL_MS - 5000;
   var LIVE_URL = String(window.TRANSIT_LIVE_URL || '').replace(/\/+$/, '');
   var STORE = 'uoc-transit-v1';
 
@@ -1238,7 +1240,7 @@
         fitPins();
         render();
         pollLive();
-        // One timer: refresh live vehicles and recompute times every 30 s.
+        // One timer: refresh live vehicles and recompute times every 45 s.
         setInterval(function () {
           if (document.hidden) return;
           pollLive();

@@ -2,8 +2,8 @@
 
 A small Cloudflare Worker that holds your CTA and Metra API keys and gives the
 transit page live arrivals. The free Workers plan (100,000 requests a day) is
-plenty; the page asks it at most about every 30 seconds per open tab, and the
-Worker reuses each upstream answer for 20 seconds.
+plenty; the page asks it at most about every 45 seconds per open tab, and the
+Worker reuses each upstream answer for 40 seconds.
 
 ## 1. Get the free API keys
 
@@ -48,8 +48,8 @@ Open `https://transit-live.<your-subdomain>.workers.dev/cta/train?stop=30212`
 ## How many requests
 
 Buses use Bus Tracker API v3, which takes up to 10 stops per call; the page
-sends all the bus stops it is showing in one request, at most every 30 s, and
+sends all the bus stops it is showing in one request, at most every 45 s, and
 only while the tab is visible and "Leave: Now" is set. The Worker remembers
-each stop for 20 s, so viewers of the same stop usually share one call. One
-open tab costs about 120 Bus Tracker calls an hour; a key's default cap is
+each stop for 40 s, so viewers of the same stop usually share one call. One
+open tab costs about 80 Bus Tracker calls an hour; a key's default cap is
 100,000 a day.

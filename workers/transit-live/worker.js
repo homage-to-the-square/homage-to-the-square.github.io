@@ -15,7 +15,10 @@
  * See README.md for setup. Free plan: 100,000 requests a day.
  */
 
-const TTL_MS = 20000;          // reuse an upstream answer this long
+// Reuse an upstream answer this long. The page asks every 45 s; a little
+// under that, so one tab's next request gets a fresh answer, while other
+// tabs asking in between share it.
+const TTL_MS = 40000;
 const memo = new Map();        // per-isolate cache: url -> {at, body}
 
 export default {
