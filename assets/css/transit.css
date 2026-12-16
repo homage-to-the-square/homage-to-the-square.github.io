@@ -186,3 +186,38 @@ html[data-theme="dark"] .tr-pick-where { color: #c8c8c8; }
 html[data-theme="dark"] .tr-pick-btn { background: #3a3a3a; color: #f2f2f2; border-color: #666; }
 html[data-theme="dark"] .tr-pick-btn:hover, html[data-theme="dark"] .tr-pick-btn:focus-visible { border-color: #e6e6e6; box-shadow: 0 0 0 1px #e6e6e6 inset; }
 html[data-theme="dark"] .tr-pick-btn:active { background: #444; }
+
+/* Trip option as an itinerary: times on the left, a line on the right that
+   is solid in the route's color while riding and dotted while walking. */
+.tr-itin { list-style: none; margin: 0.45rem 0 0; padding: 0; }
+.tr-step { position: relative; display: grid; grid-template-columns: 5.1em 1fr; column-gap: 22px; padding-bottom: 0.6rem; line-height: 1.4; }
+.tr-step:last-child { padding-bottom: 0; }
+.tr-step-t { text-align: right; white-space: nowrap; color: #555; font-variant-numeric: tabular-nums; }
+.tr-step-d { min-width: 0; }
+.tr-step-sub { color: #666; font-size: 0.92em; margin-top: 0.1rem; }
+.tr-step-sub .tr-rt { font-size: 1em; }
+.tr-step::before {             /* line down to the next step */
+  content: ''; position: absolute; top: 0.95em; bottom: -0.25em; left: calc(5.1em + 10px);
+  border-left: 2px dotted #9a9a9a;
+}
+.tr-step-ride::before { border-left: 4px solid var(--c); margin-left: -1px; }
+.tr-step:last-child::before { display: none; }
+.tr-step::after {              /* the stop dot */
+  content: ''; position: absolute; top: 0.4em; left: calc(5.1em + 5px);
+  width: 12px; height: 12px; box-sizing: border-box; border-radius: 50%;
+  background: #fff; border: 2px solid #777;
+}
+.tr-step-ride::after { border: 3px solid var(--c); }
+.tr-step-end::after { background: #800000; border-color: #800000; }
+html[data-theme="dark"] .tr-step-t { color: #c0c0c0; }
+html[data-theme="dark"] .tr-step-sub { color: #c8c8c8; }
+html[data-theme="dark"] .tr-step::before { border-left-color: #8a8a8a; }
+html[data-theme="dark"] .tr-step-ride::before { border-left-color: var(--c); }
+html[data-theme="dark"] .tr-step::after { background: #383838; border-color: #aaa; }
+html[data-theme="dark"] .tr-step-ride::after { border-color: var(--c); }
+html[data-theme="dark"] .tr-opt.is-best .tr-step::after { background: #43392f; }
+html[data-theme="dark"] .tr-step-end::after { background: #e08a8a; border-color: #e08a8a; }
+.tr-opt.is-best .tr-step::after { background: #fff8f2; }
+.tr-opt.is-best .tr-step-end::after { background: #800000; }
+.tr-nw { white-space: nowrap; }
+html[data-theme="dark"] .tr-opt.is-best .tr-step-end::after { background: #e08a8a; }
