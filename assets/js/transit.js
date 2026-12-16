@@ -1,7 +1,10 @@
 /* U of C Transit: schedule-based trip options between Hyde Park and
- * downtown (Metra Electric, CTA, UGo), plus live UGo shuttle positions.
+ * downtown (Metra Electric, CTA, UGo), with one-transfer trips, live UGo
+ * shuttle positions, and (when a live proxy is configured) live CTA and
+ * Metra arrivals.
  * Schedule data: assets/transit/schedule.json, built by
- * scripts/transit/build_transit_data.py. No build step; plain ES2017. */
+ * scripts/transit/build_transit_data.py. Live arrivals: the Cloudflare
+ * Worker in workers/transit-live. No build step; plain ES2017. */
 (function () {
   'use strict';
 
@@ -11,13 +14,20 @@
   var MAX_WALK_S = 20 * 60;    // longest walk to/from a stop
   var HORIZON_S = 3 * 3600;    // how far ahead to look for departures
   var NEAR_M = 450;            // "departures near start" radius
+  var XFER_M = 400;            // longest walk between stops when transferring
+  var XFER_BUFFER_S = 120;     // slack to make a connection
+  var MAX_XFER_OPTS = 4;       // transfer trips to list
+  var XFER_WORTH_S = 5 * 60;   // a transfer must save this much to be listed
   var PASSIO = 'https://passiogo.com/mapGetData.php';
   var PASSIO_SYSTEM = '1068';  // University of Chicago
-  var LIVE_POLL_MS = 15000;
+  var LIVE_POLL_MS = 30000;
+  var RT_TTL_MS = 30000;       // live arrivals: refetch a stop at most this often
+  var LIVE_URL = String(window.TRANSIT_LIVE_URL || '').replace(/\/+$/, '');
   var STORE = 'uoc-transit-v1';
 
   var PLACES = [
     { group: 'Hyde Park', id: 'quad', name: 'Main Quad (Reynolds Club)', lat: 41.79126, lon: -87.59864 },
+    { group: 'Hyde Park', id: 'upc', name: 'UPC (University Park Condos, 55th St)', lat: 41.79530, lon: -87.58930 },
     { group: 'Hyde Park', id: 'jones', name: 'Statistics (Jones Lab)', lat: 41.79020, lon: -87.60037 },
     { group: 'Hyde Park', id: 'reg', name: 'Regenstein Library', lat: 41.79210, lon: -87.59993 },
     { group: 'Hyde Park', id: 'ratner', name: 'Ratner Athletics Center', lat: 41.79430, lon: -87.60150 },
@@ -43,11 +53,15 @@
     pick: null,              // 'from' | 'to' while waiting for a map click
     tab: 'trip',
     selected: 0,
+    selKey: null,            // identifies the selected option across re-plans
+    focus: false,            // show only the selected trip on the map
     results: [],
     live: { ok: false, buses: [], byRoute: {}, at: null, err: null }
   };
-  var map, layers = {}, pins = {}, highlight, busLayer, ctaBusLayer;
+  var hlRenderer, map, tiles, layers = {}, pins = {}, highlight, busLayer, ctaBusLayer, focusBusLayer, focusCtl, openStopPopup;
   var activeCache = {};
+  var rt = {};               // live arrivals cache: key -> {at, busy, data, err}
+  var rtUsed = {};           // keys asked for during the current render
   var $ = function (id) { return document.getElementById(id); };
 
   // ---------------------------------------------------------------- time --
@@ -65,16 +79,21 @@
   // A query moment: service-day key, previous day key, weekday indexes, secs.
   function moment(y, m, d, t) {
     var day = new Date(Date.UTC(y, m - 1, d));
-    var prev = new Date(Date.UTC(y, m - 1, d - 1));
-    return { key: dayKey(day), wd: (day.getUTCDay() + 6) % 7, prevKey: dayKey(prev), prevWd: (prev.getUTCDay() + 6) % 7, t: t };
+    var prev = new Date(Date.UTC(y, m - 1, d - 1)), next = new Date(Date.UTC(y, m - 1, d + 1));
+    return {
+      key: dayKey(day), wd: (day.getUTCDay() + 6) % 7, prevKey: dayKey(prev), prevWd: (prev.getUTCDay() + 6) % 7,
+      nextKey: dayKey(next), nextWd: (next.getUTCDay() + 6) % 7, t: t
+    };
   }
   function dayKey(dt) {
     return '' + dt.getUTCFullYear() + pad(dt.getUTCMonth() + 1) + pad(dt.getUTCDate());
   }
   function pad(n) { return (n < 10 ? '0' : '') + n; }
 
+  function isNow() { return $('tr-when-mode').value !== 'at' || !$('tr-when').value; }
+
   function queryMoment() {
-    if ($('tr-when-mode').value === 'at' && $('tr-when').value) {
+    if (!isNow()) {
       var v = $('tr-when').value.match(/(\d+)-(\d+)-(\d+)T(\d+):(\d+)/);
       if (v) return moment(+v[1], +v[2], +v[3], +v[4] * 3600 + +v[5] * 60);
     }
@@ -112,12 +131,15 @@
     return set;
   }
 
-  // Two service-day frames cover after-midnight trips (times past 24:00).
+  // Service-day frames: yesterday's covers trips coded past 24:00; late in
+  // the evening tomorrow's covers owl trips that start after midnight.
   function frames(q) {
-    return [
+    var fr = [
       { set: activeServices(q.key, q.wd), off: 0 },
       { set: activeServices(q.prevKey, q.prevWd), off: -86400 }
     ];
+    if (q.t + HORIZON_S + 3600 > 86400) fr.push({ set: activeServices(q.nextKey, q.nextWd), off: 86400 });
+    return fr;
   }
 
   // Trip encoding: [svc, dep0, (arr_i - dep_{i-1}, dep_i - arr_i)...]
@@ -129,6 +151,20 @@
       dep[i] = arr[i] + enc[k + 1];
     }
     return { dep: dep, arr: arr };
+  }
+
+  // Calls fn(times, offset) for each active trip of p that could matter
+  // between T and T + horizon.
+  function eachTrip(p, fr, T, horizon, fn) {
+    var n = p.s.length;
+    fr.forEach(function (f) {
+      for (var t = 0; t < p.t.length; t++) {
+        var enc = p.t[t];
+        if (enc[1] + f.off > T + horizon) break;
+        if (!f.set.has(enc[0])) continue;
+        fn(decode(enc, n), f.off);
+      }
+    });
   }
 
   // ----------------------------------------------------------------- geo --
@@ -145,61 +181,228 @@
   }
   function flag(p, i) { return p.f ? p.f[i] : 0; }
 
+  // Stops within XFER_M of stop s (itself included), with walking time.
+  var nbCache = [];
+  function neighbors(s) {
+    if (nbCache[s]) return nbCache[s];
+    var a = D.stops[s], out = [[s, 0]];
+    for (var k = 0; k < D.stops.length; k++) {
+      if (k === s) continue;
+      var b = D.stops[k], m = meters(a[1], a[2], b[1], b[2]);
+      if (m <= XFER_M) out.push([k, Math.round(m * DETOUR / WALK_MPS)]);
+    }
+    return (nbCache[s] = out);
+  }
+
+  // Per stop index of pattern p: walking secs from point A (can board), or -1.
+  function originWalks(p, A) {
+    var w = new Array(p.s.length), any = false;
+    for (var i = 0; i < p.s.length; i++) {
+      w[i] = -1;
+      if (i === p.s.length - 1 || (flag(p, i) & 1)) continue;
+      var st = D.stops[p.s[i]], s = walkSecs(A, st[1], st[2]);
+      if (s <= MAX_WALK_S) { w[i] = s; any = true; }
+    }
+    return any ? w : null;
+  }
+  // Per stop index: walking secs to point B (can get off), or -1.
+  function destWalks(p, B) {
+    var w = new Array(p.s.length), any = false;
+    for (var i = 0; i < p.s.length; i++) {
+      w[i] = -1;
+      if (i === 0 || (flag(p, i) & 2)) continue;
+      var st = D.stops[p.s[i]], s = walkSecs(B, st[1], st[2]);
+      if (s <= MAX_WALK_S) { w[i] = s; any = true; }
+    }
+    return any ? w : null;
+  }
+
   // ------------------------------------------------------------- planner --
+  //
+  // An option is { legs: [{pi, i, j, dep, arr}], wo, walks: [transfer walk
+  // secs], wd, leave, arrive }: walk wo to the first leg, ride each leg,
+  // walk between legs, then walk wd. arrive includes the final walk.
 
   // Direct (one-vehicle) options from A to B, grouped by route.
-  function plan(A, B, q) {
+  function planDirect(A, B, q) {
     var T = q.t, fr = frames(q);
     var byRoute = {};
     D.patterns.forEach(function (p, pi) {
-      var oc = [], dc = [];
-      for (var i = 0; i < p.s.length; i++) {
-        var st = D.stops[p.s[i]];
-        var wo = walkSecs(A, st[1], st[2]);
-        if (wo <= MAX_WALK_S && !(flag(p, i) & 1) && i < p.s.length - 1) oc.push([i, wo]);
-        var wd = walkSecs(B, st[1], st[2]);
-        if (wd <= MAX_WALK_S && !(flag(p, i) & 2) && i > 0) dc.push([i, wd]);
-      }
-      if (!oc.length || !dc.length) return;
-      if (oc[0][0] >= dc[dc.length - 1][0]) return;
-      var n = p.s.length;
-      fr.forEach(function (f) {
-        for (var t = 0; t < p.t.length; t++) {
-          var enc = p.t[t];
-          if (enc[1] + f.off > T + HORIZON_S) break;
-          if (!f.set.has(enc[0])) continue;
-          var tm = decode(enc, n), best = null;
-          for (var a = 0; a < oc.length; a++) {
-            var i = oc[a][0], wo = oc[a][1], dep = tm.dep[i] + f.off;
-            if (dep < T + wo || dep > T + HORIZON_S) continue;
-            for (var b = 0; b < dc.length; b++) {
-              var j = dc[b][0];
-              if (j <= i) continue;
-              var total = tm.arr[j] + f.off + dc[b][1];
-              var walk = wo + dc[b][1];
-              if (!best || total < best.total || (total === best.total && walk < best.walk)) {
-                best = { pi: pi, i: i, j: j, dep: dep, arr: tm.arr[j] + f.off, wo: wo, wd: dc[b][1], total: total, walk: walk };
-              }
+      var ow = originWalks(p, A), dw = ow && destWalks(p, B);
+      if (!dw) return;
+      eachTrip(p, fr, T, HORIZON_S, function (tm, off) {
+        var best = null, bi = -1, bLeave = -Infinity;
+        for (var k = 0; k < p.s.length; k++) {
+          if (bi >= 0 && dw[k] >= 0) {
+            var arrive = tm.arr[k] + off + dw[k];
+            if (!best || arrive < best.arrive) {
+              best = { legs: [{ pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: tm.arr[k] + off }], wo: ow[bi], walks: [], wd: dw[k], leave: bLeave, arrive: arrive };
             }
           }
-          if (best) (byRoute[p.r] = byRoute[p.r] || []).push(best);
+          if (ow[k] >= 0) {
+            var dep = tm.dep[k] + off;
+            // Of the stops this bus passes, board where you can leave latest.
+            if (dep >= T + ow[k] && dep <= T + HORIZON_S && dep - ow[k] > bLeave) { bi = k; bLeave = dep - ow[k]; }
+          }
+        }
+        if (best) (byRoute[p.r] = byRoute[p.r] || []).push(best);
+      });
+    });
+
+    return Object.keys(byRoute).map(function (r) {
+      var opts = byRoute[r].sort(function (x, y) { return x.arrive - y.arrive || y.leave - x.leave; });
+      var seen = {}, uniq = [];
+      opts.forEach(function (o) { if (!seen[o.legs[0].dep]) { seen[o.legs[0].dep] = 1; uniq.push(o); } });
+      var best = uniq[0];
+      // Later departures, skipping any that a later-leaving trip beats (expresses overtake locals).
+      var later = uniq.filter(function (o) { return o.leave > best.leave; })
+        .sort(function (x, y) { return x.leave - y.leave; });
+      later = later.filter(function (o, n) {
+        return !later.slice(n + 1).some(function (x) { return x.arrive <= o.arrive; });
+      });
+      return { routes: [D.routes[r]], best: best, later: later.slice(0, 3) };
+    });
+  }
+
+  // Trips with exactly one transfer: ride route r1, walk (up to XFER_M) to
+  // a stop of another route r2, ride r2 to near B. Best per (r1, r2) pair.
+  function planTransfers(A, B, q) {
+    var T = q.t, fr = frames(q), HZ = HORIZON_S + 3600;
+
+    // 1. Earliest arrival at every stop reachable by one ride from A, per route.
+    var first = {};
+    D.patterns.forEach(function (p, pi) {
+      var ow = originWalks(p, A);
+      if (!ow) return;
+      var lab = first[p.r] = first[p.r] || {};
+      eachTrip(p, fr, T, HORIZON_S, function (tm, off) {
+        var bi = -1, bLeave = -Infinity;
+        for (var k = 0; k < p.s.length; k++) {
+          if (bi >= 0 && !(flag(p, k) & 2)) {
+            var arr = tm.arr[k] + off, s = p.s[k], cur = lab[s];
+            if (!cur || arr < cur.arr || (arr === cur.arr && bLeave > cur.leave)) {
+              lab[s] = { pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: arr, wo: ow[bi], leave: bLeave };
+            }
+          }
+          if (ow[k] >= 0) {
+            var dep = tm.dep[k] + off;
+            if (dep >= T + ow[k] && dep <= T + HORIZON_S && dep - ow[k] > bLeave) { bi = k; bLeave = dep - ow[k]; }
+          }
         }
       });
     });
 
-    var walkOnly = walkSecs(A, B.lat, B.lon);
-    var groups = Object.keys(byRoute).map(function (r) {
-      var opts = byRoute[r].sort(function (x, y) { return x.total - y.total || x.walk - y.walk; });
-      var seen = {}, uniq = [];
-      opts.forEach(function (o) { if (!seen[o.dep]) { seen[o.dep] = 1; uniq.push(o); } });
-      uniq.sort(function (x, y) { return x.total - y.total; });
-      return { route: D.routes[r], best: uniq[0], later: uniq.slice(1, 4) };
-    }).filter(function (g) { return g.best.total < T + walkOnly; });
-
-    groups.forEach(function (g) { g.status = liveStatus(g.route, g.best.dep - T); });
-    groups.sort(function (x, y) {
-      return (x.status === 'off') - (y.status === 'off') || x.best.total - y.best.total;
+    // 2. When you could be ready to board at each stop, after a short walk.
+    var ready = {};
+    Object.keys(first).forEach(function (r1) {
+      var rd = ready[r1] = {};
+      Object.keys(first[r1]).forEach(function (s) {
+        var lab = first[r1][s];
+        neighbors(+s).forEach(function (nb) {
+          var t = lab.arr + nb[1] + XFER_BUFFER_S, c = rd[nb[0]];
+          if (!c || t < c.t) rd[nb[0]] = { t: t, lab: lab, w: nb[1] };
+        });
+      });
     });
+
+    // 3. Second ride, on a different route, to near B.
+    var combos = {};
+    D.patterns.forEach(function (p, pi) {
+      var dw = destWalks(p, B);
+      if (!dw) return;
+      Object.keys(ready).forEach(function (r1) {
+        if (+r1 === p.r) return;
+        var rd = ready[r1], can = false;
+        for (var i = 0; i < p.s.length - 1; i++) if (rd[p.s[i]] && !(flag(p, i) & 1)) { can = true; break; }
+        if (!can) return;
+        eachTrip(p, fr, T, HZ, function (tm, off) {
+          var bi = -1, bInfo = null;
+          for (var k = 0; k < p.s.length; k++) {
+            if (bi >= 0 && dw[k] >= 0) {
+              var arrive = tm.arr[k] + off + dw[k], key = r1 + '|' + p.r, c = combos[key];
+              if (!c || arrive < c.arrive || (arrive === c.arrive && bInfo.lab.leave > c.leave)) {
+                combos[key] = {
+                  r1: +r1, xs: p.s[bi], legs: [bInfo.lab, { pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: tm.arr[k] + off }],
+                  wo: bInfo.lab.wo, walks: [bInfo.w], wd: dw[k], leave: bInfo.lab.leave, arrive: arrive
+                };
+              }
+            }
+            var rk = rd[p.s[k]];
+            if (rk && k < p.s.length - 1 && !(flag(p, k) & 1) && tm.dep[k] + off >= rk.t &&
+                (bi < 0 || rk.lab.leave > bInfo.lab.leave)) { bi = k; bInfo = rk; }
+          }
+        });
+      });
+    });
+
+    // 4. The fastest first ride may then wait a long time; take the latest
+    //    first ride that still makes the same connection.
+    return Object.keys(combos).map(function (key) {
+      var c = combos[key], l2 = c.legs[1];
+      var later = latestFeeder(c.r1, c.xs, l2.dep, A, q);
+      if (later && later.lab.leave > c.leave) {
+        c.legs[0] = later.lab; c.walks = [later.w]; c.wo = later.lab.wo; c.leave = later.lab.leave;
+      }
+      return { routes: [D.routes[c.r1], D.routes[D.patterns[l2.pi].r]], best: c, later: [] };
+    });
+  }
+
+  // Latest-leaving ride on route r1 from A that reaches a stop near xs by
+  // `deadline` (the connecting departure from xs).
+  function latestFeeder(r1, xs, deadline, A, q) {
+    var T = q.t, fr = frames(q), near = {}, best = null;
+    neighbors(xs).forEach(function (nb) { near[nb[0]] = nb[1]; });
+    D.patterns.forEach(function (p, pi) {
+      if (p.r !== r1) return;
+      var ow = originWalks(p, A);
+      if (!ow) return;
+      eachTrip(p, fr, T, HORIZON_S, function (tm, off) {
+        var bi = -1, bLeave = -Infinity;
+        for (var k = 0; k < p.s.length; k++) {
+          var w = near[p.s[k]];
+          if (bi >= 0 && w !== undefined && !(flag(p, k) & 2) && tm.arr[k] + off + w + XFER_BUFFER_S <= deadline) {
+            if (!best || bLeave > best.lab.leave || (bLeave === best.lab.leave && w < best.w)) {
+              best = { lab: { pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: tm.arr[k] + off, wo: ow[bi], leave: bLeave }, w: w };
+            }
+          }
+          if (ow[k] >= 0) {
+            var dep = tm.dep[k] + off;
+            if (dep >= T + ow[k] && dep <= T + HORIZON_S && dep - ow[k] > bLeave) { bi = k; bLeave = dep - ow[k]; }
+          }
+        }
+      });
+    });
+    return best;
+  }
+
+  // All options: direct routes, plus transfer trips that no simpler or
+  // better option beats (leaves no earlier and arrives no later).
+  function plan(A, B, q) {
+    var T = q.t, walkOnly = walkSecs(A, B.lat, B.lon);
+    var direct = planDirect(A, B, q).filter(function (g) { return g.best.arrive < T + walkOnly; });
+    var xfer = planTransfers(A, B, q).filter(function (g) { return g.best.arrive < T + walkOnly; });
+    direct.concat(xfer).forEach(function (g) {
+      g.status = g.routes.map(function (r, n) { return liveStatus(r, g.best.legs[n].dep - T); });
+      g.off = g.status.indexOf('off') >= 0;
+    });
+    var running = direct.filter(function (g) { return !g.off; });
+    // x beats y if it leaves no earlier and arrives no later; an option with
+    // more transfers also has to win by XFER_WORTH_S to be worth listing.
+    var beats = function (x, y) {
+      var a = x.best, b = y.best, slack = x.routes.length < y.routes.length ? XFER_WORTH_S : 0;
+      return x.routes.length <= y.routes.length && a.leave + slack >= b.leave && a.arrive <= b.arrive + slack &&
+        (slack > 0 || a.leave > b.leave || a.arrive < b.arrive);
+    };
+    // Transfer trips that arrive much later than the fastest option are noise.
+    var fastest = Math.min.apply(null, running.concat(xfer.filter(function (g) { return !g.off; }))
+      .map(function (g) { return g.best.arrive; }).concat([T + walkOnly]));
+    xfer = xfer.filter(function (g) { return g.best.arrive <= fastest + 30 * 60 && !running.some(function (x) { return beats(x, g); }); })
+      .sort(function (x, y) { return x.off - y.off || x.best.arrive - y.best.arrive; });
+    xfer = xfer.filter(function (g, n) {
+      return !xfer.slice(0, n).some(function (x) { return !x.off && beats(x, g); });
+    }).slice(0, MAX_XFER_OPTS);
+    var groups = direct.concat(xfer);
+    groups.sort(function (x, y) { return x.off - y.off || x.best.arrive - y.best.arrive || x.routes.length - y.routes.length; });
     return { groups: groups, walk: walkOnly, T: T };
   }
 
@@ -238,16 +441,10 @@
   }
 
   function collectDeps(p, i, fr, T, out, horizon) {
-    var n = p.s.length;
     horizon = horizon || HORIZON_S;
-    fr.forEach(function (f) {
-      for (var t = 0; t < p.t.length; t++) {
-        var enc = p.t[t];
-        if (enc[1] + f.off > T + horizon) break;
-        if (!f.set.has(enc[0])) continue;
-        var dep = decode(enc, n).dep[i] + f.off;
-        if (dep >= T && dep <= T + horizon) out.push(dep);
-      }
+    eachTrip(p, fr, T, horizon, function (tm, off) {
+      var dep = tm.dep[i] + off;
+      if (dep >= T && dep <= T + horizon) out.push(dep);
     });
   }
   function uniqSorted(a) {
@@ -255,12 +452,127 @@
     return a.filter(function (x, i) { return i === 0 || x !== a[i - 1]; });
   }
 
+  // ------------------------------------------------------ live arrivals --
+  //
+  // Via the transit-live Worker (window.TRANSIT_LIVE_URL). Each stop is
+  // fetched on demand, at most every RT_TTL_MS, and only for "Leave: Now".
+
+  function liveOn() { return !!LIVE_URL && isNow() && D && D.stops[0] && D.stops[0].length > 4; }
+
+  function rtGet(key, path, parse) {
+    if (!liveOn()) return null;
+    var e = rt[key] || (rt[key] = { at: 0, busy: false, data: null, err: null });
+    rtUsed[key] = 1;
+    if (!e.busy && Date.now() - e.at > RT_TTL_MS) {
+      e.busy = true;
+      fetch(LIVE_URL + path).then(function (r) {
+        return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j; });
+      }).then(function (j) { e.data = parse(j); e.err = null; })
+        .catch(function (err) { e.err = (err && err.message) || 'network error'; e.data = null; })
+        .then(function () { e.at = Date.now(); e.busy = false; rtChanged(); });
+    }
+    return e.data;
+  }
+
+  var rtTimer = null;
+  function rtChanged() {
+    clearTimeout(rtTimer);
+    rtTimer = setTimeout(function () {
+      if (state.tab !== 'ugo') render();
+      refreshPopup();
+    }, 150);
+  }
+  function refreshPopup() {
+    if (openStopPopup && openStopPopup.popup.isOpen()) openStopPopup.popup.setContent(stopPopup(openStopPopup.stop));
+  }
+
+  // Chicago wall-clock "YYYYMMDD HH:MM" / "YYYY-MM-DDTHH:MM:SS" -> secs
+  // relative to today's Chicago midnight (the frame schedule times use).
+  function wallSecs(s) {
+    var m = String(s || '').match(/(\d{4})-?(\d\d)-?(\d\d)[ T](\d\d):(\d\d)(?::(\d\d))?/);
+    if (!m) return null;
+    var n = chicagoNow();
+    var days = (Date.UTC(+m[1], +m[2] - 1, +m[3]) - Date.UTC(n.y, n.m - 1, n.d)) / 86400000;
+    return days * 86400 + (+m[4]) * 3600 + (+m[5]) * 60 + (+(m[6] || 0));
+  }
+  function epochSecs(e) { return chicagoNow().t + (e - Date.now() / 1000); }
+
+  // Live predictions for a CTA stop: [{rt, des, secs, dly}] or null.
+  function ctaPreds(route, si) {
+    var id = D.stops[si][4], kind = route.mode === 'rail' ? 'train' : 'bus';
+    return rtGet('cta-' + kind + ':' + id, '/cta/' + kind + '?stop=' + encodeURIComponent(id), function (j) {
+      return (j.prd || []).map(function (x) { return { rt: x.rt, des: x.des, secs: wallSecs(x.t), dly: x.dly }; })
+        .filter(function (x) { return x.secs != null; })
+        .sort(function (a, b) { return a.secs - b.secs; });
+    });
+  }
+
+  // Metra: stop_id -> [{pred, sched}] (secs), from all Metra Electric trips.
+  function metraRT() {
+    return rtGet('metra', '/metra', function (j) {
+      var by = {};
+      (j.trips || []).forEach(function (t) {
+        (t.stops || []).forEach(function (u) {
+          var time = u[3] != null ? u[3] : u[1], delay = u[3] != null ? u[4] : u[2];
+          if (time == null) return;
+          var pred = epochSecs(time);
+          (by[u[0]] = by[u[0]] || []).push({ pred: pred, sched: delay != null ? pred - delay : null });
+        });
+      });
+      return by;
+    });
+  }
+  // Minutes late (secs) for the Metra train scheduled at `sched` from stop si.
+  function metraDelay(si, sched) {
+    var by = metraRT(), list = by && by[D.stops[si][4]];
+    if (!list) return null;
+    var best = null, bd = Infinity;
+    list.forEach(function (x) {
+      if (x.sched != null && Math.abs(x.sched - sched) <= 90) { best = x.pred - x.sched; bd = -1; }
+    });
+    // Without a delay we can't tell which scheduled train an update is for.
+    return bd < 0 ? best : null;
+  }
+
+  function fmtWait(s) { var m = Math.round(s / 60); return m <= 0 ? 'due' : m + ' min'; }
+
+  // One line of live info for boarding `route` at stop si at scheduled `dep`.
+  function liveLine(route, si, dep) {
+    if (!liveOn()) return '';
+    var now = chicagoNow().t;
+    if (route.agency === 'metra') {
+      var d = metraDelay(si, dep);
+      if (d == null) return '';
+      return d >= 120 ? '<span class="tr-rt late">Live: Metra ' + Math.round(d / 60) + ' min late</span>'
+        : '<span class="tr-rt">Live: Metra on time</span>';
+    }
+    if (route.agency !== 'cta') return '';
+    // Bus and Train Tracker only predict about 30 minutes ahead.
+    if (dep - now > 30 * 60) return '';
+    var list = ctaPreds(route, si);
+    if (!list) return '';
+    var code = route.id.split(':')[1];
+    var from = Math.max(now - 60, dep - 15 * 60);
+    var mine = list.filter(function (x) { return x.rt === code && x.secs >= from; }).slice(0, 3);
+    var what = route.mode === 'rail' ? 'trains' : 'buses';
+    if (!mine.length) return '<span class="tr-rt none">Live: no ' + what + ' predicted at this stop</span>';
+    return '<span class="tr-rt' + (mine[0].dly ? ' late' : '') + '">Live ' + routeShort(route) + ' at ' + esc(stopName(si)) + ': ' +
+      mine.map(function (x) { return fmtWait(x.secs - now) + (x.dly ? ' (delayed)' : ''); }).join(', ') + '</span>';
+  }
+
   // -------------------------------------------------------------- render --
 
+  function optKey(g) {
+    return g ? g.routes.map(function (r) { return r.id; }).join('>') + '@' + g.best.legs[0].dep : null;
+  }
+
+  function routeShort(route) {
+    if (route.agency === 'cta' && route.mode === 'bus') return '#' + route.short;
+    if (route.agency === 'ugo') return 'UGo ' + route.long;
+    return route.short;
+  }
   function tag(route) {
-    var label = route.agency === 'cta' && route.mode === 'bus' ? '#' + route.short : route.short;
-    if (route.agency === 'ugo') label = 'UGo ' + route.long;
-    return '<span class="tr-tag" style="background:' + route.color + ';color:' + route.text + '">' + esc(label) + '</span>';
+    return '<span class="tr-tag" style="background:' + route.color + ';color:' + route.text + '">' + esc(routeShort(route)) + '</span>';
   }
   function routeTitle(route) {
     if (route.agency === 'cta' && route.mode === 'bus') return '#' + route.short + ' ' + route.long;
@@ -271,22 +583,27 @@
     return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; });
   }
   function stopName(i) { return D.stops[i][0]; }
-  function badge(status, route) {
-    if (route && route.agency === 'ugo') {
-      var approx = ' <span class="tr-badge sched" title="The university publishes only rough shuttle timetables">times approximate</span>';
-      if (status === 'live') return '<span class="tr-badge live">shuttle running now</span>' + approx;
-      if (status === 'off') return '<span class="tr-badge off">no shuttle tracked now</span>';
-      return approx;
-    }
-    if (status === 'live') return '<span class="tr-badge live">shuttle running now</span>';
-    if (status === 'live-cta') return '<span class="tr-badge live">buses tracked live on map</span>';
-    if (status === 'off') return '<span class="tr-badge off">no shuttle tracked now</span>';
-    return '<span class="tr-badge sched">scheduled</span>';
+  // "<b>stop</b>" + "." without doubling a stop name's own final period.
+  function bStop(i) { var n = stopName(i); return '<b>' + esc(n) + '</b>' + (/\.$/.test(n) ? '' : '.'); }
+  function badges(g) {
+    var html = '', ugo = false;
+    g.routes.forEach(function (route, n) {
+      var status = g.status[n], who = g.routes.length > 1 ? esc(routeShort(route)) + ': ' : '';
+      if (route.agency === 'ugo') ugo = true;
+      if (status === 'live') html += '<span class="tr-badge live">' + who + 'shuttle running now</span>';
+      else if (status === 'live-cta') html += '<span class="tr-badge live">' + who + 'buses tracked live</span>';
+      else if (status === 'off') html += '<span class="tr-badge off">' + who + 'no shuttle tracked now</span>';
+    });
+    if (g.routes.length > 1) html = '<span class="tr-badge xfer">1 transfer</span>' + html;
+    if (ugo && !g.off) html += '<span class="tr-badge sched" title="The university publishes only rough shuttle timetables">times approximate</span>';
+    if (!html) html = '<span class="tr-badge sched">scheduled</span>';
+    return html;
   }
 
   function render() {
     if (!D) return;
     var out = $('tr-out');
+    rtUsed = {};
     if (state.tab === 'trip') out.innerHTML = renderTrip();
     else if (state.tab === 'near') out.innerHTML = renderNear();
     else if (state.tab === 'metra') out.innerHTML = renderMetra();
@@ -294,14 +611,20 @@
     if (state.tab === 'trip') {
       Array.prototype.forEach.call(out.querySelectorAll('.tr-opt[data-i]'), function (el) {
         el.addEventListener('click', function () {
-          state.selected = +el.getAttribute('data-i');
+          var i = +el.getAttribute('data-i');
+          if (state.focus && state.selected === i) { setFocus(false); return; }
+          state.selected = i;
+          state.selKey = optKey(state.results[i]);
+          state.focus = true;
           render();
+          fitSelected();
         });
       });
       drawSelected();
     } else {
       clearHighlight();
     }
+    applyFocus();
   }
 
   function renderTrip() {
@@ -309,28 +632,50 @@
     var q = queryMoment();
     var r = plan(state.from, state.to, q);
     state.results = r.groups;
-    if (state.selected >= r.groups.length) state.selected = 0;
+    // Re-plans can reorder options; keep the one the user picked, or let go.
+    var keep = state.selKey ? r.groups.map(optKey).indexOf(state.selKey) : -1;
+    if (keep >= 0) state.selected = keep;
+    else { state.selected = 0; state.selKey = null; state.focus = false; }
     var html = '';
     if (!r.groups.length) {
-      html += '<p class="tr-muted">No direct ride beats walking in the next ' + HORIZON_S / 3600 + ' hours.</p>';
+      html += '<p class="tr-muted">No ride beats walking in the next ' + HORIZON_S / 3600 + ' hours.</p>';
+    } else {
+      html += '<p class="tr-muted tr-tip">' + (state.focus ? 'Showing only the selected trip on the map. Click it again (or “Show all lines”) to see every line.'
+        : 'Click an option to show just that trip on the map.') + '</p>';
     }
     r.groups.forEach(function (g, k) {
-      var o = g.best, p = D.patterns[o.pi];
-      var leave = o.dep - o.wo;
-      html += '<div class="tr-opt' + (k === 0 ? ' is-best' : '') + (k === state.selected ? ' is-selected' : '') + '" data-i="' + k + '">' +
-        '<div class="tr-opt-head"><span>' + tag(g.route) + badge(g.status, g.route) + '</span>' +
-        '<span><span class="tr-opt-arr">' + fmtTime(o.arr + o.wd) + '</span> <span class="tr-opt-dur">' + fmtMin(o.total - r.T) + '</span></span></div>' +
-        '<div class="tr-opt-body">Leave <b>' + fmtIn(leave - r.T) + '</b> (' + fmtTime(leave) + '). ' +
-        'Walk ' + fmtMin(o.wo) + ' to <b>' + esc(stopName(p.s[o.i])) + '</b>, ' +
-        'board at ' + fmtTime(o.dep) + ' toward ' + esc(p.h) + ', ' +
-        'ride ' + fmtMin(o.arr - o.dep) + ' to <b>' + esc(stopName(p.s[o.j])) + '</b>, walk ' + fmtMin(o.wd) + '.</div>' +
-        (g.later.length ? '<div class="tr-opt-next">Later: ' + g.later.map(function (x) { return fmtTime(x.dep); }).join(', ') + '</div>' : '') +
+      var o = g.best, leg0 = o.legs[0], p0 = D.patterns[leg0.pi];
+      var leave = o.leave;
+      var steps = 'Walk ' + fmtMin(o.wo) + ' to ' + bStop(p0.s[leg0.i]) + ' ';
+      var live = [];
+      o.legs.forEach(function (lg, n) {
+        var p = D.patterns[lg.pi], route = D.routes[p.r];
+        if (n > 0) {
+          var prevStop = D.patterns[o.legs[n - 1].pi].s[o.legs[n - 1].j], here = p.s[lg.i];
+          var wait = lg.dep - (o.legs[n - 1].arr + o.walks[n - 1]);
+          steps += (here === prevStop ? 'Transfer there' : 'Walk ' + fmtMin(o.walks[n - 1]) + ' to <b>' + esc(stopName(here)) + '</b>') +
+            (wait >= 60 ? ' (wait about ' + fmtMin(wait) + ')' : '') + '. ';
+        }
+        steps += 'Take ' + tag(route) + ' at ' + fmtTime(lg.dep) + ' toward ' + esc(p.h) + ', ride ' + fmtMin(lg.arr - lg.dep) +
+          ' to ' + bStop(p.s[lg.j]) + ' ';
+        var ln = liveLine(route, p.s[lg.i], lg.dep);
+        if (ln) live.push(ln);
+      });
+      steps += 'Walk ' + fmtMin(o.wd) + '.';
+      html += '<div class="tr-opt' + (k === 0 && !g.off ? ' is-best' : '') + (k === state.selected ? ' is-selected' : '') + '" data-i="' + k + '">' +
+        '<div class="tr-opt-head"><span>' + g.routes.map(tag).join('<span class="tr-arrow">›</span>') + badges(g) + '</span>' +
+        '<span><span class="tr-opt-arr">' + fmtTime(o.arrive) + '</span> <span class="tr-opt-dur">' + fmtMin(o.arrive - r.T) + '</span></span></div>' +
+        '<div class="tr-opt-body">Leave <b>' + fmtIn(leave - r.T) + '</b> (' + fmtTime(leave) + '). ' + steps + '</div>' +
+        (live.length ? '<div class="tr-opt-live">' + live.join('<br>') + '</div>' : '') +
+        (g.later.length ? '<div class="tr-opt-next">Later: ' + g.later.map(function (x) { return fmtTime(x.legs[0].dep); }).join(', ') + '</div>' : '') +
         '</div>';
     });
-    html += '<div class="tr-opt" style="cursor:default"><div class="tr-opt-head"><span><span class="tr-tag" style="background:#555;color:#fff">Walk</span></span>' +
+    html += '<div class="tr-opt tr-opt-walk"><div class="tr-opt-head"><span><span class="tr-tag" style="background:#555;color:#fff">Walk</span></span>' +
       '<span><span class="tr-opt-arr">' + fmtTime(r.T + r.walk) + '</span> <span class="tr-opt-dur">' + fmtMin(r.walk) + '</span></span></div>' +
       '<div class="tr-opt-body">Walk the whole way (about ' + (meters(state.from.lat, state.from.lon, state.to.lat, state.to.lon) * DETOUR / 1609).toFixed(1) + ' mi).</div></div>';
     if (state.live.err) html += '<p class="tr-warn">Live UGo tracker unavailable, so shuttle times are schedule-only.</p>';
+    var rtErr = Object.keys(rtUsed).map(function (k) { return rt[k].err; }).filter(Boolean)[0];
+    if (liveOn() && rtErr) html += '<p class="tr-warn">Live CTA/Metra arrivals unavailable (' + esc(rtErr) + ').</p>';
     return html;
   }
 
@@ -340,9 +685,11 @@
     var rows = nearby(state.from, q, NEAR_M);
     if (!rows.length) return '<p class="tr-muted">Nothing departs within ' + NEAR_M + ' m of ' + esc(state.from.name) + ' in the next few hours.</p>';
     var html = '<div class="tr-board"><p class="tr-muted">Within about ' + Math.round(NEAR_M * DETOUR / WALK_MPS / 60) + ' minutes’ walk of ' + esc(state.from.name) + '.</p><table><tr><th>Route</th><th>Stop</th><th>Next</th></tr>';
-    rows.forEach(function (r) {
+    rows.forEach(function (r, n) {
+      var ln = n < 8 ? liveLine(r.route, r.stop, r.deps[0]) : '';   // live for the first few rows only
       html += '<tr><td>' + tag(r.route) + '<br><span class="tr-muted">to ' + esc(r.head) + '</span></td><td>' + esc(stopName(r.stop)) +
-        '</td><td class="t">' + r.deps.map(function (d) { return fmtTime(d) + ' <span class="tr-muted">(' + fmtIn(d - q.t) + ')</span>'; }).join('<br>') + '</td></tr>';
+        '</td><td class="t">' + r.deps.map(function (d) { return fmtTime(d) + ' <span class="tr-muted">(' + fmtIn(d - q.t) + ')</span>'; }).join('<br>') +
+        (ln ? '<br>' + ln : '') + '</td></tr>';
     });
     return html + '</table></div>';
   }
@@ -373,30 +720,30 @@
       html += '<h3>' + esc(name) + '</h3><table><tr><th>To downtown</th><th>Arrives Millennium</th><th>From downtown</th></tr>';
       for (var k = 0; k < Math.max(inb.length, outb.length); k++) {
         var a = inb[k], b = outb[k];
-        html += '<tr><td class="t">' + (a ? fmtTime(a.dep) + ' <span class="tr-muted">(' + fmtIn(a.dep - q.t) + ')</span>' : '') + '</td>' +
+        html += '<tr><td class="t">' + (a ? fmtTime(a.dep) + ' <span class="tr-muted">(' + fmtIn(a.dep - q.t) + ')</span>' + delayTag(si, a.dep) : '') + '</td>' +
           '<td class="t">' + (a ? fmtTime(a.arr) : '') + '</td>' +
-          '<td class="t">' + (b ? fmtTime(b.dep) + ' <span class="tr-muted">leaves Millennium ' + fmtTime(b.origin) + '</span>' : '') + '</td></tr>';
+          '<td class="t">' + (b ? fmtTime(b.dep) + delayTag(si, b.dep) + ' <span class="tr-muted">leaves Millennium ' + fmtTime(b.origin) + '</span>' : '') + '</td></tr>';
       }
       if (!inb.length && !outb.length) html += '<tr><td colspan="3" class="tr-muted">No trains in the next few hours.</td></tr>';
       html += '</table>';
     });
-    return html + '<p class="tr-muted">Scheduled times. For delays, see <a href="https://metra.com/train-tracker">Metra Train Tracker</a>.</p></div>';
+    return html + '<p class="tr-muted">' + (liveOn() ? 'Scheduled times, with live delays where Metra reports them.' : 'Scheduled times.') +
+      ' See also <a href="https://metra.com/train-tracker">Metra Train Tracker</a>.</p></div>';
+  }
+  function delayTag(si, dep) {
+    if (!liveOn()) return '';
+    var d = metraDelay(si, dep);
+    if (d == null) return '';
+    return d >= 120 ? ' <span class="tr-rt late">+' + Math.round(d / 60) + ' min</span>' : ' <span class="tr-rt">on time</span>';
   }
 
   // For Metra: trips from stop i (dep) to stop j (arr); outbound records the
   // downtown origin time instead.
   function collectTrips(p, i, j, fr, T, out, outbound) {
-    var n = p.s.length;
-    fr.forEach(function (f) {
-      for (var t = 0; t < p.t.length; t++) {
-        var enc = p.t[t];
-        if (enc[1] + f.off > T + HORIZON_S + 3600) break;
-        if (!f.set.has(enc[0])) continue;
-        var tm = decode(enc, n);
-        var dep = (outbound ? tm.arr[i] : tm.dep[i]) + f.off;
-        if (dep < T || dep > T + HORIZON_S + 3600) continue;
-        out.push({ dep: dep, arr: tm.arr[j] + f.off, origin: tm.dep[0] + f.off });
-      }
+    eachTrip(p, fr, T, HORIZON_S + 3600, function (tm, off) {
+      var dep = (outbound ? tm.arr[i] : tm.dep[i]) + off;
+      if (dep < T || dep > T + HORIZON_S + 3600) return;
+      out.push({ dep: dep, arr: tm.arr[j] + off, origin: tm.dep[0] + off });
     });
   }
   function dedupeDep(a) { return a.filter(function (x, i) { return i === 0 || x.dep !== a[i - 1].dep; }); }
@@ -423,16 +770,53 @@
 
   // ----------------------------------------------------------------- map --
 
+  function isDark() { return document.documentElement.getAttribute('data-theme') === 'dark'; }
+  // Dark route colors (e.g. #414145) vanish on the dark basemap: lighten them.
+  function lineColor(hex) {
+    var m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+    if (!isDark() || !m) return hex;
+    var n = parseInt(m[1], 16), c = [n >> 16, (n >> 8) & 255, n & 255];
+    var lum = (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
+    if (lum >= 0.45) return hex;
+    var k = 0.55 - lum;
+    return '#' + c.map(function (v) { return pad2(Math.round(v + (255 - v) * k).toString(16)); }).join('');
+  }
+  function pad2(x) { return x.length < 2 ? '0' + x : x; }
+  var netLines = [];        // [polyline, route color, isRail] to restyle on theme change
+  function netStyle(color, rail) {
+    return { color: lineColor(color), weight: rail ? 3.5 : 2, opacity: rail ? 0.75 : (isDark() ? 0.8 : 0.5) };
+  }
+  // Esri's gray canvas basemap: no API key, few colors, so the transit lines
+  // stand out. Base and labels are separate layers.
+  function tileUrl(part) {
+    return 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_' + (isDark() ? 'Dark' : 'Light') +
+      '_Gray_' + part + '/MapServer/tile/{z}/{y}/{x}';
+  }
+
   function initMap() {
     map = L.map('tr-map', { zoomControl: true, preferCanvas: true }).setView([41.835, -87.605], 12);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-    }).addTo(map);
+    // A muted basemap that follows the site's light/dark theme.
+    var tileOpts = { maxZoom: 19, maxNativeZoom: 16 };
+    tiles = [
+      L.tileLayer(tileUrl('Base'), L.extend({
+        attribution: 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+      }, tileOpts)).addTo(map),
+      L.tileLayer(tileUrl('Reference'), tileOpts).addTo(map)
+    ];
+    new MutationObserver(function () {
+      tiles[0].setUrl(tileUrl('Base'));
+      tiles[1].setUrl(tileUrl('Reference'));
+      netLines.forEach(function (x) { x[0].setStyle(netStyle(x[1], x[2])); });
+      if (state.tab === 'trip') drawSelected();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
-    var groups = { metra: 'Metra Electric', rail: 'CTA trains', bus: 'CTA buses', ugo: 'UGo shuttles' };
-    Object.keys(groups).forEach(function (k) { layers[k] = L.layerGroup().addTo(map); });
-    var busStops = L.layerGroup();
+    // Every line and stop goes in one pane, so a selected trip can hide them all.
+    map.createPane('network').style.zIndex = 350;
+
+    // Only the trains are on by default; buses and shuttles are in the layer menu.
+    var groups = { metra: ['Metra Electric', true], rail: ['CTA trains', true], ugo: ['UGo shuttle routes', false], bus: ['CTA bus routes', false] };
+    Object.keys(groups).forEach(function (k) { layers[k] = L.layerGroup(); if (groups[k][1]) layers[k].addTo(map); });
+    var smallStops = { bus: L.layerGroup(), ugo: L.layerGroup() };
     var modeKey = function (r) { return r.agency === 'metra' ? 'metra' : r.agency === 'ugo' ? 'ugo' : r.mode === 'rail' ? 'rail' : 'bus'; };
 
     var drawn = {};
@@ -440,38 +824,63 @@
       var r = D.routes[p.r];
       if (p.shape == null || drawn[p.shape]) return;
       drawn[p.shape] = 1;
+      var rail = r.mode === 'rail';
       D.shapes[p.shape].forEach(function (line) {
-        L.polyline(line, { color: r.color, weight: r.mode === 'bus' ? 2.5 : 4, opacity: 0.55, interactive: false })
+        var pl = L.polyline(line, L.extend({ pane: 'network', interactive: false }, netStyle(r.color, rail)))
           .addTo(layers[modeKey(r)]);
+        netLines.push([pl, r.color, rail]);
       });
     });
 
     var stopMode = {};
     D.patterns.forEach(function (p) {
       var k = modeKey(D.routes[p.r]);
-      p.s.forEach(function (s) { if (!stopMode[s] || k !== 'bus') stopMode[s] = k; });
+      p.s.forEach(function (s) { if (!stopMode[s] || k === 'metra' || k === 'rail') stopMode[s] = k; });
     });
     Object.keys(stopMode).forEach(function (s) {
       var st = D.stops[s], k = stopMode[s], big = k === 'metra' || k === 'rail';
       var m = L.circleMarker([st[1], st[2]], {
-        radius: big ? 5 : 3.5, weight: 1.5, color: '#fff', fillOpacity: 1,
+        // bubblingMouseEvents: false, or the map's own click popup replaces this one.
+        pane: 'network', bubblingMouseEvents: false, radius: big ? 4 : 3, weight: 1.5, color: '#fff', fillOpacity: 1,
         fillColor: k === 'metra' ? '#EB5C00' : k === 'rail' ? '#333' : k === 'ugo' ? '#800000' : '#5b6b7b'
       });
-      m.on('click', function () { m.bindPopup(stopPopup(+s)).openPopup(); });
-      m.addTo(k === 'bus' ? busStops : layers[k]);
+      m.on('click', function () {
+        m.bindPopup(stopPopup(+s)).openPopup();
+        openStopPopup = { popup: m.getPopup(), stop: +s };
+      });
+      m.addTo(big ? layers[k] : smallStops[k]);
     });
-    var syncBusStops = function () {
-      if (map.getZoom() >= 15 && map.hasLayer(layers.bus)) busStops.addTo(map); else busStops.remove();
+    // Bus and shuttle stops only once zoomed in, and only with their lines.
+    var syncStops = function () {
+      ['bus', 'ugo'].forEach(function (k) {
+        if (map.getZoom() >= 15 && map.hasLayer(layers[k])) smallStops[k].addTo(map); else smallStops[k].remove();
+      });
     };
-    map.on('zoomend overlayadd overlayremove', syncBusStops);
+    map.on('zoomend overlayadd overlayremove', syncStops);
 
+    // Live UGo shuttles on by default; live CTA buses are in the layer menu.
     busLayer = L.layerGroup().addTo(map);
-    ctaBusLayer = L.layerGroup().addTo(map);
+    ctaBusLayer = L.layerGroup();
+    focusBusLayer = L.layerGroup().addTo(map);   // the selected trip's vehicles
     var overlays = {};
-    Object.keys(groups).forEach(function (k) { overlays[groups[k]] = layers[k]; });
+    Object.keys(groups).forEach(function (k) { overlays[groups[k][0]] = layers[k]; });
     overlays['Live UGo shuttles'] = busLayer;
     overlays['Live CTA buses'] = ctaBusLayer;
     L.control.layers(null, overlays, { collapsed: true }).addTo(map);
+
+    // "Show all lines" button, visible while a single trip is shown.
+    var FocusCtl = L.Control.extend({
+      options: { position: 'topright' },
+      onAdd: function () {
+        var b = L.DomUtil.create('button', 'tr-focus-btn');
+        b.type = 'button';
+        b.textContent = 'Show all lines';
+        L.DomEvent.disableClickPropagation(b);
+        L.DomEvent.on(b, 'click', function () { setFocus(false); });
+        return b;
+      }
+    });
+    focusCtl = new FocusCtl().addTo(map);
 
     map.on('click', function (e) {
       if (state.pick) {
@@ -489,6 +898,7 @@
         });
       });
     });
+    applyFocus();
   }
 
   function stopPopup(si) {
@@ -503,8 +913,12 @@
     var html = '<b>' + esc(st[0]) + '</b><table>';
     var list = Object.keys(rows).map(function (k) { rows[k].deps = uniqSorted(rows[k].deps).slice(0, 3); return rows[k]; })
       .filter(function (r) { return r.deps.length; }).sort(function (a, b) { return a.deps[0] - b.deps[0]; });
+    var liveDone = {};
     list.forEach(function (r) {
-      html += '<tr><td>' + tag(r.route) + '</td><td>to ' + esc(r.head) + '</td><td>' + r.deps.map(fmtTime).join(', ') + '</td></tr>';
+      var ln = '';
+      if (!liveDone[r.route.id]) { liveDone[r.route.id] = 1; ln = liveLine(r.route, si, r.deps[0]); }
+      html += '<tr><td>' + tag(r.route) + '</td><td>to ' + esc(r.head) + '</td><td>' + r.deps.map(fmtTime).join(', ') +
+        (ln ? '<br>' + ln : '') + '</td></tr>';
     });
     if (!list.length) html += '<tr><td class="tr-muted">No departures in the next few hours.</td></tr>';
     return html + '</table>';
@@ -530,20 +944,80 @@
 
   function clearHighlight() { if (highlight) { highlight.remove(); highlight = null; } }
 
+  // The route's own shape between two stops, else straight stop-to-stop lines.
+  function legPoints(lg) {
+    var p = D.patterns[lg.pi];
+    var stops = p.s.slice(lg.i, lg.j + 1).map(function (s) { return [D.stops[s][1], D.stops[s][2]]; });
+    if (p.shape == null) return stops;
+    var a = stops[0], b = stops[stops.length - 1], best = null;
+    D.shapes[p.shape].forEach(function (line) {
+      var ia = nearestPt(line, a, 0);
+      if (ia.d > 150) return;
+      var ib = nearestPt(line, b, ia.i);
+      if (ib.d > 150 || ib.i <= ia.i) return;
+      if (!best || ia.d + ib.d < best.d) best = { line: line, i: ia.i, j: ib.i, d: ia.d + ib.d };
+    });
+    if (!best) return stops;
+    return [a].concat(best.line.slice(best.i, best.j + 1), [b]);
+  }
+  function nearestPt(line, pt, from) {
+    var bi = -1, bd = Infinity;
+    for (var i = from; i < line.length; i++) {
+      var d = meters(line[i][0], line[i][1], pt[0], pt[1]);
+      if (d < bd) { bd = d; bi = i; }
+    }
+    return { i: bi, d: bd };
+  }
+
   function drawSelected() {
     clearHighlight();
     var g = state.results[state.selected];
-    if (!g) return;
-    var o = g.best, p = D.patterns[o.pi];
-    var pts = p.s.slice(o.i, o.j + 1).map(function (s) { return [D.stops[s][1], D.stops[s][2]]; });
-    var a = pts[0], b = pts[pts.length - 1];
-    highlight = L.layerGroup([
-      L.polyline([[state.from.lat, state.from.lon], a], { color: '#333', weight: 3, dashArray: '4 6' }),
-      L.polyline(pts, { color: g.route.color, weight: 7, opacity: 0.9 }),
-      L.polyline([b, [state.to.lat, state.to.lon]], { color: '#333', weight: 3, dashArray: '4 6' }),
-      L.circleMarker(a, { radius: 6, color: '#000', weight: 2, fillColor: '#fff', fillOpacity: 1 }).bindTooltip('Board: ' + D.stops[p.s[o.i]][0]),
-      L.circleMarker(b, { radius: 6, color: '#000', weight: 2, fillColor: '#fff', fillOpacity: 1 }).bindTooltip('Get off: ' + D.stops[p.s[o.j]][0])
-    ]).addTo(map);
+    if (!g || !state.from || !state.to) return;
+    var o = g.best, parts = [], prev = [state.from.lat, state.from.lon];
+    // SVG, not canvas: a full-map canvas above the stop markers would swallow their clicks.
+    hlRenderer = hlRenderer || L.svg();
+    var dark = isDark();
+    var dot = function (ll, text) {
+      return L.circleMarker(ll, { renderer: hlRenderer, bubblingMouseEvents: false, radius: 6, color: dark ? '#fff' : '#000', weight: 2, fillColor: dark ? '#222' : '#fff', fillOpacity: 1 }).bindTooltip(text);
+    };
+    var walk = function (a, b) {
+      return L.polyline([a, b], { renderer: hlRenderer, interactive: false, color: dark ? '#ddd' : '#555', weight: 3, dashArray: '4 6' });
+    };
+    o.legs.forEach(function (lg, n) {
+      var p = D.patterns[lg.pi], route = D.routes[p.r], pts = legPoints(lg);
+      parts.push(walk(prev, pts[0]));
+      parts.push(L.polyline(pts, { renderer: hlRenderer, interactive: false, color: dark ? '#111' : '#fff', weight: 10, opacity: 0.8 }));
+      parts.push(L.polyline(pts, { renderer: hlRenderer, interactive: false, color: lineColor(route.color), weight: 6, opacity: 0.95 }));
+      parts.push(dot(pts[0], (n ? 'Transfer to ' : 'Board ') + routeTitle(route) + ': ' + stopName(p.s[lg.i])));
+      parts.push(dot(pts[pts.length - 1], 'Get off ' + routeTitle(route) + ': ' + stopName(p.s[lg.j])));
+      prev = pts[pts.length - 1];
+    });
+    parts.push(walk(prev, [state.to.lat, state.to.lon]));
+    highlight = L.layerGroup(parts).addTo(map);
+  }
+
+  function fitSelected() {
+    if (highlight && state.focus) {
+      var b = L.latLngBounds([]);
+      highlight.eachLayer(function (l) { b.extend(l.getBounds ? l.getBounds() : l.getLatLng()); });
+      if (b.isValid()) map.fitBounds(b.pad(0.15));
+    }
+  }
+
+  // While a trip is selected (focus), hide every other line, stop and
+  // vehicle; live vehicles on the trip's own routes stay.
+  function focused() { return state.focus && state.tab === 'trip' && !!state.results[state.selected]; }
+  function setFocus(on) {
+    state.focus = on;
+    render();
+  }
+  function applyFocus() {
+    if (!map) return;
+    var f = focused();
+    map.getPane('network').style.display = f ? 'none' : '';
+    var el = focusCtl && focusCtl.getContainer();
+    if (el) el.style.display = f ? '' : 'none';
+    drawBuses();
   }
 
   function fitPins() {
@@ -572,6 +1046,7 @@
         b.cta = /\(CTA\)/.test(raw);
         b.name = raw.replace(/\(CTA\)/g, '').trim();
         b.ctaRoute = b.cta ? D.routes.find(function (r) { return r.agency === 'cta' && norm(r.long) === norm(b.name); }) : null;
+        b.ugoRoute = b.cta ? null : D.routes.find(function (r) { return r.agency === 'ugo' && norm(r.long) === norm(b.name); });
       });
       // Only show CTA buses on routes this page has schedules for.
       buses = buses.filter(function (b) { return !b.cta || b.ctaRoute; });
@@ -586,7 +1061,6 @@
         named[label].count++;
       });
       state.live = { ok: true, buses: buses, byRoute: byRoute, named: named, at: fmtTime(chicagoNow().t), err: null };
-      drawBuses();
       render();
     }).catch(function (e) {
       state.live.err = (e && e.message) || 'network error';
@@ -595,17 +1069,26 @@
   }
 
   function drawBuses() {
+    if (!busLayer) return;
     busLayer.clearLayers();
     ctaBusLayer.clearLayers();
-    state.live.buses.forEach(function (b) {
+    focusBusLayer.clearLayers();
+    var only = null;
+    if (focused()) {
+      only = {};
+      state.results[state.selected].routes.forEach(function (r) { only[r.id] = 1; });
+    }
+    (state.live.buses || []).forEach(function (b) {
+      var route = b.ctaRoute || b.ugoRoute;
+      if (only && !(route && only[route.id])) return;
       var color = b.ctaRoute ? b.ctaRoute.color : (b.color || '#800000');
       var label = b.ctaRoute ? esc(b.ctaRoute.short) : '&#9650;';
-      var size = b.cta ? 20 : 18;
+      var size = b.cta ? 18 : 16;
       L.marker([+b.latitude, +b.longitude], {
         icon: L.divIcon({ className: '', html: '<div class="tr-bus-icon" style="background:' + esc(color) + ';width:' + size + 'px;height:' + size + 'px;line-height:' + (size - 4) + 'px">' + label + '</div>', iconSize: [size, size], iconAnchor: [size / 2, size / 2] }),
         zIndexOffset: b.cta ? 400 : 500
       }).bindTooltip((b.cta ? 'CTA ' + (b.ctaRoute ? '#' + esc(b.ctaRoute.short) + ' ' : '') : 'UGo ') + esc(b.name) + ' (bus ' + esc(String(b.busName || b.bus || '').replace(/\(CTA\)/g, '').trim()) + ')')
-        .addTo(b.cta ? ctaBusLayer : busLayer);
+        .addTo(only ? focusBusLayer : b.cta ? ctaBusLayer : busLayer);
     });
   }
 
@@ -629,6 +1112,8 @@
     }
     if (pt) sel.value = pt.id;
     state.selected = 0;
+    state.selKey = null;
+    state.focus = false;
     save();
     drawPins();
     if (!quiet) render();
@@ -700,7 +1185,8 @@
       .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function (data) {
         D = data;
-        $('tr-built').textContent = 'Schedules updated ' + D.generated.slice(0, 10) + '.';
+        $('tr-built').textContent = 'Schedules updated ' + D.generated.slice(0, 10) + '.' +
+          (LIVE_URL ? ' Live CTA and Metra arrivals on.' : '');
         initMap();
         var saved = load();
         var byId = function (id) { return PLACES.find(function (p) { return p.id === id; }); };
@@ -709,9 +1195,13 @@
         fitPins();
         render();
         pollLive();
-        setInterval(pollLive, LIVE_POLL_MS);
-        setInterval(function () { if ($('tr-when-mode').value === 'now') render(); }, 30000);
-        document.addEventListener('visibilitychange', function () { if (!document.hidden) { pollLive(); render(); } });
+        // One timer: refresh live vehicles and recompute times every 30 s.
+        setInterval(function () {
+          if (document.hidden) return;
+          pollLive();
+          if (isNow()) { render(); refreshPopup(); }
+        }, LIVE_POLL_MS);
+        document.addEventListener('visibilitychange', function () { if (!document.hidden) { pollLive(); render(); refreshPopup(); } });
       })
       .catch(function (e) {
         $('tr-out').innerHTML = '<p class="tr-warn">Could not load schedules: ' + esc(e.message) + '</p>';

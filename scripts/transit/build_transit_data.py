@@ -309,7 +309,9 @@ def build(cache):
         if key not in stop_index:
             stop_index[key] = len(data["stops"])
             name, la, lo_ = info
-            data["stops"].append([name, round(la, 6), round(lo_, 6), feed])
+            # The GTFS stop_id lets the page ask the live-arrival APIs
+            # (CTA Bus/Train Tracker, Metra GTFS-realtime) about this stop.
+            data["stops"].append([name, round(la, 6), round(lo_, 6), feed, sid])
         return stop_index[key]
 
     for feed, url in FEEDS.items():

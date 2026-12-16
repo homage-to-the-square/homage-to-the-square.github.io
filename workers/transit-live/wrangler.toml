@@ -1,0 +1,9 @@
+name = "transit-live"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Pages allowed to call this Worker (comma-separated, no trailing slash).
+ALLOWED_ORIGINS = "https://homage-to-the-square.github.io,http://localhost:4000,http://127.0.0.1:4000"
+# Metra GTFS-realtime trip updates endpoint; the token is added as ?api_token=.
+METRA_TRIPUPDATES_URL = "https://gtfspublic.metrarr.com/gtfs/public/tripupdates"

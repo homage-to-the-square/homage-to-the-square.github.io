@@ -160,6 +160,8 @@ include:
   - _pages
   - files
 exclude:
+  - workers
+  - scripts
   - "*.sublime-project"
   - "*.sublime-workspace"
   - .asset-cache
@@ -353,3 +355,7 @@ compress_html:
   clippings: all
   ignore:
     envs: development
+
+# U of C Transit page: URL of the live-arrivals Cloudflare Worker
+# (workers/transit-live/README.md). Leave empty for schedules only.
+transit_live_url         : ""

@@ -15,5 +15,8 @@ layout: default
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-<script>window.TRANSIT_DATA_URL = "{{ base_path }}/assets/transit/schedule.json";</script>
+<script>
+  window.TRANSIT_DATA_URL = "{{ base_path }}/assets/transit/schedule.json";
+  window.TRANSIT_LIVE_URL = {{ site.transit_live_url | default: "" | jsonify }};
+</script>
 <script src="{{ base_path }}/assets/js/transit.js"></script>
