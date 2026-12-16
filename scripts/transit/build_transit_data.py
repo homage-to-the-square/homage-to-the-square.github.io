@@ -35,8 +35,9 @@ METRA_ROUTES = {"ME"}
 CTA_ROUTES = {"2", "3", "4", "6", "15", "28", "55", "171", "172", "192", "J14", "G", "Red"}
 UGO_SKIP = {"Move In Charter"}  # route_long_name of UGo routes to ignore
 
-# Hyde Park up to the Gold Coast, the lakefront west past Union Station.
-BBOX = dict(lat_min=41.765, lat_max=41.905, lon_min=-87.70, lon_max=-87.56)
+# 71st St up to Division St, from just west of Ashland Ave (1600 W) to the
+# lake. A trip is kept only for its stops inside this box.
+BBOX = dict(lat_min=41.765, lat_max=41.905, lon_min=-87.668, lon_max=-87.56)
 
 # Keep calendar exceptions this many days back / ahead of the build date.
 DATE_WINDOW = (-3, 120)
