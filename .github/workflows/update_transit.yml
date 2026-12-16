@@ -2,13 +2,25 @@ name: Update transit schedules
 
 # Rebuilds assets/transit/schedule.json from the Metra, CTA and UGo GTFS
 # feeds so the /transit/ page keeps up with schedule changes.
+#
+# - Twice a week: a full rebuild (CTA and UGo publish no change marker).
+# - Every hour: a quick look at Metra's published.txt, the publish time of
+#   its schedule. Metra's developer page asks developers to use it to decide
+#   when to rebuild; planned updates go out at 3:00 AM Chicago time, urgent
+#   ones at any time. Only when it differs from the one last built from
+#   (assets/transit/metra-published.txt) does the hourly run rebuild.
 on:
   schedule:
-    - cron: "17 9 * * 1,4"   # Mon and Thu, ~3-4 AM Chicago
+    - cron: "17 9 * * 1,4"   # full rebuild: Mon and Thu, ~3-4 AM Chicago
+    - cron: "41 * * * *"     # hourly: has Metra published a new schedule?
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: update-transit
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -16,16 +28,53 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check Metra's schedule publish time
+        id: metra
+        run: |
+          # First line only, printable characters only: it ends up in a file and an output.
+          # If Metra can't be reached, treat it as nothing new rather than failing every hour.
+          new=$(curl -fsS --retry 3 https://schedules.metrarail.com/gtfs/published.txt | head -n 1 | tr -cd '[:print:]' | sed -e 's/[[:space:]]*$//') || new=
+          old=$(cat assets/transit/metra-published.txt 2>/dev/null || true)
+          echo "Metra published: '$new' (last built from: '$old')"
+          if [ -z "$new" ]; then
+            echo "Could not read published.txt; the hourly run will not rebuild."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$new" != "$old" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "published=$new" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether to rebuild
+        id: go
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ] || [ "${{ github.event.schedule }}" = "17 9 * * 1,4" ] || [ "${{ steps.metra.outputs.changed }}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nothing new from Metra; skipping the rebuild."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-python@v5
+        if: steps.go.outputs.build == 'true'
         with:
           python-version: "3.12"
 
       - name: Build schedule data
+        if: steps.go.outputs.build == 'true'
         run: python scripts/transit/build_transit_data.py
 
+      - name: Remember Metra's publish time
+        if: steps.go.outputs.build == 'true' && steps.metra.outputs.published != ''
+        env:
+          PUBLISHED: ${{ steps.metra.outputs.published }}   # passed as data, never as shell code
+        run: printf '%s\n' "$PUBLISHED" > assets/transit/metra-published.txt
+
       - name: Commit if changed
+        if: steps.go.outputs.build == 'true'
         run: |
-          if git diff --quiet -- assets/transit; then
+          if git diff --quiet -- assets/transit && [ -z "$(git status --porcelain -- assets/transit)" ]; then
             echo "No schedule changes."
             exit 0
           fi
@@ -33,4 +82,5 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add assets/transit
           git commit -m "Update transit schedules"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
           git push

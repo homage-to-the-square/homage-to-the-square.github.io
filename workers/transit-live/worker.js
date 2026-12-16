@@ -8,11 +8,14 @@
  *   GET /cta/bus?stop=<id>[,<id>...]    CTA Bus Tracker v3 predictions, up to
  *                                       10 stops per call; each has `stp`
  *   GET /cta/train?stop=<GTFS stop_id>  CTA Train Tracker arrivals (platform id)
- *   GET /metra                          Metra Electric trip updates, as JSON
+ *   GET /metra                          Metra Electric and Rock Island trip
+ *                                       updates (GTFS-realtime), as JSON
  *   GET /usage                          today's CTA request counts and the cap
  *
  * Secrets (wrangler secret put ...): CTA_BUS_KEY, CTA_TRAIN_KEY, METRA_TOKEN.
- * Vars (wrangler.toml): ALLOWED_ORIGINS, METRA_TRIPUPDATES_URL.
+ * Vars (wrangler.toml): ALLOWED_ORIGINS, METRA_TRIPUPDATES_URL (default
+ * https://gtfspublic.metrarr.com/gtfs/public/tripupdates; the token is sent
+ * as "Authorization: Bearer", per Metra's developer page).
  * Optional D1 binding USAGE_DB: shares the daily CTA request count between
  * all copies of the Worker (see "Daily CTA budget" below).
  * See README.md for setup. Free plan: 100,000 requests a day.
@@ -183,11 +186,11 @@ function remember(key, body) {
   memo.set(key, { at: Date.now(), body });
   if (memo.size > 500) memo.delete(memo.keys().next().value);
 }
-async function upstreamGet(upstream, kind) {
+async function upstreamGet(upstream, kind, headers) {
   const host = new URL(upstream).hostname;
   let r;
   try {
-    r = await fetch(upstream, { headers: { 'User-Agent': 'transit-live-proxy/1.0' }, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+    r = await fetch(upstream, { headers: { 'User-Agent': 'transit-live-proxy/1.0', ...headers }, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
   } catch (e) {
     throw new Error(host + (e && e.name === 'TimeoutError' ? ' did not answer in time' : ' unreachable'));
   }
@@ -198,12 +201,12 @@ async function upstreamGet(upstream, kind) {
 
 // Fetch with a short shared cache, so many page views cost one upstream call.
 // If the upstream call fails, an answer up to STALE_MS old is used instead.
-async function cached(upstream, kind, beforeUpstream) {
+async function cached(upstream, kind, beforeUpstream, headers) {
   const hit = fresh(upstream);
   if (hit) return hit.body;
   try {
     if (beforeUpstream) await beforeUpstream();
-    const body = await upstreamGet(upstream, kind);
+    const body = await upstreamGet(upstream, kind, headers);
     remember(upstream, body);
     return body;
   } catch (e) {
@@ -276,17 +279,30 @@ async function ctaTrain(url, env, ctx) {
 
 async function metra(env) {
   const token = needKey(env, 'METRA_TOKEN');
-  const base = env.METRA_TRIPUPDATES_URL || 'https://gtfspublic.metrarr.com/gtfs/public/tripupdates';
-  const bytes = await cached(base + (base.includes('?') ? '&' : '?') + 'api_token=' + encodeURIComponent(token), 'bytes');
+  // Metra accepts the key as a bearer token or an api_token parameter; the
+  // header keeps it out of URLs. Metra updates this feed every 30 seconds.
+  const url = env.METRA_TRIPUPDATES_URL || 'https://gtfspublic.metrarr.com/gtfs/public/tripupdates';
+  const bytes = await cached(url, 'bytes', null, { Authorization: 'Bearer ' + token });
   let feed;
   try { feed = decodeFeed(bytes); } catch (e) { throw new Error('Metra sent an unreadable feed'); }
-  // Only Metra Electric serves Hyde Park; keeps the answer small.
-  return { at: Date.now(), trips: feed.filter((t) => /^ME/i.test(t.route) || /^ME[_-]/i.test(t.id)) };
+  // Only the lines in the planner's area; keeps the answer small.
+  const lines = ['ME', 'RI'];
+  return {
+    at: Date.now(),
+    feed_time: feed.time,     // FeedHeader.timestamp (POSIX s), for staleness
+    trips: feed.trips.filter((t) => lines.includes(t.route) || lines.some((l) => t.id.startsWith(l + '_'))),
+  };
 }
 
 // ---------------------------------------------------------------------------
-// Minimal GTFS-realtime protobuf decoder (FeedMessage -> trip updates only).
-// Field numbers from gtfs-realtime.proto.
+// Minimal GTFS-realtime protobuf decoder (FeedMessage -> header timestamp and
+// trip updates). Field numbers from gtfs-realtime.proto. Each trip comes out
+// as { id, route, date, rel, stops }: date is TripDescriptor.start_date
+// (YYYYMMDD), rel its schedule_relationship (0 SCHEDULED, 1 ADDED,
+// 2 UNSCHEDULED, 3 CANCELED, ...), and each stop is [stop_id, arrival time,
+// arrival delay, departure time, departure delay, stop_sequence, rel] with
+// rel the StopTimeUpdate schedule_relationship (0 SCHEDULED, 1 SKIPPED,
+// 2 NO_DATA). Missing values are null.
 
 // Every read is checked against `end`, so a cut-off or corrupt feed throws
 // at once instead of reading past its end.
@@ -324,11 +340,19 @@ const int64 = (v) => Number(BigInt.asIntN(64, v));
 // readable trip update throws.
 function decodeFeed(buf) {
   const out = [];
+  let time = null;
   const r = reader(buf, 0, buf.length);
   try {
     while (r.more()) {
       const [f, wt] = r.tag();
-      if (f === 2 && wt === 2) {                   // entity
+      if (f === 1 && wt === 2) {                   // header
+        const h = reader(buf, ...r.bytes());
+        while (h.more()) {
+          const [g, w] = h.tag();
+          if (g === 3 && w === 0) time = int64(h.varint());   // timestamp
+          else h.skip(w);
+        }
+      } else if (f === 2 && wt === 2) {            // entity
         const t = decodeEntity(buf, r.bytes());
         if (t) out.push(t);
       } else r.skip(wt);
@@ -336,7 +360,7 @@ function decodeFeed(buf) {
   } catch (e) {
     if (!out.length) throw e;
   }
-  return out;
+  return { time, trips: out };
 }
 
 function decodeEntity(buf, [s, e]) {
@@ -352,7 +376,7 @@ function decodeEntity(buf, [s, e]) {
 
 function decodeTripUpdate(buf, [s, e]) {
   const r = reader(buf, s, e);
-  const t = { id: '', route: '', stops: [] };
+  const t = { id: '', route: '', date: null, rel: 0, stops: [] };
   while (r.more()) {
     const [f, wt] = r.tag();
     if (f === 1 && wt === 2) {                     // trip descriptor
@@ -361,15 +385,19 @@ function decodeTripUpdate(buf, [s, e]) {
         const [g, w] = d.tag();
         if (g === 1 && w === 2) t.id = str(buf, d.bytes());
         else if (g === 5 && w === 2) t.route = str(buf, d.bytes());
+        else if (g === 3 && w === 2) t.date = str(buf, d.bytes());          // start_date
+        else if (g === 4 && w === 0) t.rel = Number(d.varint());           // schedule_relationship
         else d.skip(w);
       }
     } else if (f === 2 && wt === 2) {              // stop_time_update
       const u = reader(buf, ...r.bytes());
-      // [stop_id, arrival time, arrival delay, departure time, departure delay]
-      const row = ['', null, null, null, null];
+      // [stop_id, arrival time, arrival delay, departure time, departure delay, stop_sequence, rel]
+      const row = ['', null, null, null, null, null, 0];
       while (u.more()) {
         const [g, w] = u.tag();
         if (g === 4 && w === 2) row[0] = str(buf, u.bytes());
+        else if (g === 1 && w === 0) row[5] = Number(u.varint());           // stop_sequence
+        else if (g === 5 && w === 0) row[6] = Number(u.varint());           // schedule_relationship
         else if ((g === 2 || g === 3) && w === 2) {
           const ev = reader(buf, ...u.bytes()), k = g === 2 ? 1 : 3;
           while (ev.more()) {
@@ -380,7 +408,7 @@ function decodeTripUpdate(buf, [s, e]) {
           }
         } else u.skip(w);
       }
-      if (row[0]) t.stops.push(row);
+      if (row[0] || row[5] != null) t.stops.push(row);
     } else r.skip(wt);
   }
   return t;

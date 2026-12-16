@@ -28,6 +28,27 @@ npx wrangler deploy
 If Metra gives you a different endpoint than the one in `wrangler.toml`, change
 `METRA_TRIPUPDATES_URL` there and deploy again.
 
+## Metra's developer terms, and how this follows them
+
+From <https://metra.com/developers>:
+
+- Apps must serve Metra data from their own host: browsers only ever call
+  this Worker, never Metra.
+- Realtime feeds are at `https://gtfspublic.metrarr.com` and take the key as a
+  bearer token or an `api_token` parameter; the Worker sends
+  `Authorization: Bearer <METRA_TOKEN>`, which keeps the key out of URLs.
+- The feeds update every 30 seconds, "no need to check any more frequently":
+  the Worker reuses an answer for 40 seconds and the page asks every 45.
+- Trip updates follow the GTFS-realtime reference: the page matches them to
+  a trip by trip_id and start_date; a CANCELED trip is left out of trip
+  plans and marked canceled on the Metra board; a SKIPPED stop shows as
+  not served; a stop without its own update takes the delay of the nearest
+  earlier stop that has one (by stop_sequence), stopping at NO_DATA; a feed
+  older than 15 minutes is ignored. With no update for a trip, it is assumed
+  to run to schedule, as Metra says.
+- The schedule (static GTFS) is rebuilt when Metra's `published.txt` changes:
+  the "Update transit schedules" workflow checks it every hour.
+
 ## 3. Point the page at it
 
 In `_config.yml`, set
@@ -43,7 +64,10 @@ and push. Until this is set, the page shows schedules only.
 Open `https://transit-live.<your-subdomain>.workers.dev/cta/train?stop=30212`
 (Monroe, Red Line) in a browser: you should get JSON with a `prd` list.
 `/cta/bus?stop=1515,2501` should list buses at both stops (each has `stp`).
-`/metra` should list Metra Electric trips with their stop updates.
+`/metra` should give `{"at": ..., "feed_time": ..., "trips": [...]}`: Metra
+Electric and Rock Island trip updates. `feed_time` is when Metra built the
+feed (Unix seconds) and should be within the last minute or so. `trips` can
+be empty when no trains are reporting, e.g. late at night.
 
 ## How many requests
 

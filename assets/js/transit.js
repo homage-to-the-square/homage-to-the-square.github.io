@@ -144,7 +144,19 @@
       arr[i] = dep[i - 1] + enc[k];
       dep[i] = arr[i] + enc[k + 1];
     }
-    return { dep: dep, arr: arr };
+    // Metra trips add their GTFS trip_id and stop_sequence numbers.
+    return { dep: dep, arr: arr, id: enc.length > 2 * n ? enc[2 * n] : null, seq: enc.length > 2 * n + 1 ? enc[2 * n + 1] : null };
+  }
+  // What a leg needs to find its own trip in a live feed, or null.
+  function tripRef(tm, off) { return tm.id ? { id: tm.id, seq: tm.seq, off: off } : null; }
+  // False for a trip its agency's live feed says is canceled (Metra may
+  // announce those hours ahead): the planner then offers the next one.
+  function runs(tm, off) {
+    if (!tm.id || !liveOn()) return true;
+    var rt = metraRT(), T = rt && !rt.stale && rt.byTrip[tm.id];
+    if (!T || T.rel !== 3) return true;
+    var sd = serviceDay(off);
+    return !!(T.date && sd && T.date !== sd);
   }
 
   // Calls fn(times, offset) for each active trip of p that could matter
@@ -225,12 +237,13 @@
       var ow = originWalks(p, A), dw = ow && destWalks(p, B);
       if (!dw) return;
       eachTrip(p, fr, T, HORIZON_S, function (tm, off) {
+        if (!runs(tm, off)) return;
         var best = null, bi = -1, bLeave = -Infinity;
         for (var k = 0; k < p.s.length; k++) {
           if (bi >= 0 && dw[k] >= 0) {
             var arrive = tm.arr[k] + off + dw[k];
             if (!best || arrive < best.arrive) {
-              best = { legs: [{ pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: tm.arr[k] + off }], wo: ow[bi], walks: [], wd: dw[k], leave: bLeave, arrive: arrive };
+              best = { legs: [{ pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: tm.arr[k] + off, trip: tripRef(tm, off) }], wo: ow[bi], walks: [], wd: dw[k], leave: bLeave, arrive: arrive };
             }
           }
           if (ow[k] >= 0) {
@@ -270,12 +283,13 @@
       if (!ow) return;
       var lab = first[p.r] = first[p.r] || {};
       eachTrip(p, fr, T, HORIZON_S, function (tm, off) {
+        if (!runs(tm, off)) return;
         var bi = -1, bLeave = -Infinity;
         for (var k = 0; k < p.s.length; k++) {
           if (bi >= 0 && !(flag(p, k) & 2)) {
             var arr = tm.arr[k] + off, s = p.s[k], cur = lab[s];
             if (!cur || arr < cur.arr || (arr === cur.arr && bLeave > cur.leave)) {
-              lab[s] = { pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: arr, wo: ow[bi], leave: bLeave };
+              lab[s] = { pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: arr, wo: ow[bi], leave: bLeave, trip: tripRef(tm, off) };
             }
           }
           if (ow[k] >= 0) {
@@ -310,13 +324,14 @@
         for (var i = 0; i < p.s.length - 1; i++) if (rd[p.s[i]] && !(flag(p, i) & 1)) { can = true; break; }
         if (!can) return;
         eachTrip(p, fr, T, HZ, function (tm, off) {
+          if (!runs(tm, off)) return;
           var bi = -1, bInfo = null;
           for (var k = 0; k < p.s.length; k++) {
             if (bi >= 0 && dw[k] >= 0) {
               var arrive = tm.arr[k] + off + dw[k], key = r1 + '|' + p.r, c = combos[key];
               if (!c || arrive < c.arrive || (arrive === c.arrive && bInfo.lab.leave > c.leave)) {
                 combos[key] = {
-                  r1: +r1, xs: p.s[bi], legs: [bInfo.lab, { pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: tm.arr[k] + off }],
+                  r1: +r1, xs: p.s[bi], legs: [bInfo.lab, { pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: tm.arr[k] + off, trip: tripRef(tm, off) }],
                   wo: bInfo.lab.wo, walks: [bInfo.w], wd: dw[k], leave: bInfo.lab.leave, arrive: arrive
                 };
               }
@@ -351,12 +366,13 @@
       var ow = originWalks(p, A);
       if (!ow) return;
       eachTrip(p, fr, T, HORIZON_S, function (tm, off) {
+        if (!runs(tm, off)) return;
         var bi = -1, bLeave = -Infinity;
         for (var k = 0; k < p.s.length; k++) {
           var w = near[p.s[k]];
           if (bi >= 0 && w !== undefined && !(flag(p, k) & 2) && tm.arr[k] + off + w + XFER_BUFFER_S <= deadline) {
             if (!best || bLeave > best.lab.leave || (bLeave === best.lab.leave && w < best.w)) {
-              best = { lab: { pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: tm.arr[k] + off, wo: ow[bi], leave: bLeave }, w: w };
+              best = { lab: { pi: pi, i: bi, j: k, dep: tm.dep[bi] + off, arr: tm.arr[k] + off, wo: ow[bi], leave: bLeave, trip: tripRef(tm, off) }, w: w };
             }
           }
           if (ow[k] >= 0) {
@@ -628,45 +644,93 @@
       .sort(function (a, b) { return a.secs - b.secs; });
   }
 
-  // Metra: stop_id -> [{pred, sched}] (secs), from all Metra Electric trips.
+  // Metra live data (GTFS-realtime trip updates, via the Worker), read as the
+  // GTFS-realtime reference says: updates belong to a trip (trip_id and
+  // start_date); a CANCELED trip does not run; a stop's delay comes from its
+  // own update, or else is carried forward from the nearest earlier stop that
+  // has one; a SKIPPED stop is not served and passes no delay on; NO_DATA
+  // stops the carrying forward. A feed older than METRA_STALE_S is ignored.
+  var METRA_STALE_S = 15 * 60;
   function metraRT() {
     return rtGet('metra', '/metra', function (j) {
-      var by = {};
+      var out = { byTrip: {}, byStop: {}, stale: false };
+      if (j && j.feed_time && Date.now() / 1000 - j.feed_time > METRA_STALE_S) { out.stale = true; return out; }
       arr(j && j.trips).forEach(function (t) {
-        arr(t && t.stops).forEach(function (u) {
+        if (!t || typeof t !== 'object') return;
+        var ups = [];
+        arr(t.stops).forEach(function (u) {
           if (!Array.isArray(u)) return;
-          var time = u[3] != null ? u[3] : u[1], delay = u[3] != null ? u[4] : u[2];
-          if (time == null || !isFinite(time)) return;
-          var pred = epochSecs(time);
-          (by[u[0]] = by[u[0]] || []).push({ pred: pred, sched: delay != null ? pred - delay : null });
+          var x = { stop: u[0] || null, arr: num(u[1]), arrDelay: num(u[2]), dep: num(u[3]), depDelay: num(u[4]), seq: num(u[5]), rel: num(u[6]) || 0 };
+          ups.push(x);
+          // For views that don't know the trip (Departures near start): by stop.
+          var time = x.dep != null ? x.dep : x.arr, delay = x.dep != null ? x.depDelay : x.arrDelay;
+          if (x.stop && time != null && delay != null && x.rel === 0 && !t.rel) {
+            var pred = epochSecs(time);
+            (out.byStop[x.stop] = out.byStop[x.stop] || []).push({ pred: pred, sched: pred - delay });
+          }
         });
+        if (t.id) out.byTrip[t.id] = { rel: num(t.rel) || 0, date: t.date || null, ups: ups };
       });
-      return by;
+      return out;
     });
   }
-  // Minutes late (secs) for the Metra train scheduled at `sched` from stop si.
-  function metraDelay(si, sched) {
-    var by = metraRT(), list = by && by[D.stops[si][4]];
-    if (!list) return null;
-    var best = null, bd = Infinity;
-    list.forEach(function (x) {
-      if (x.sched != null && Math.abs(x.sched - sched) <= 90) { best = x.pred - x.sched; bd = -1; }
-    });
-    // Without a delay we can't tell which scheduled train an update is for.
-    return bd < 0 ? best : null;
+  function num(v) { return v == null || !isFinite(v) ? null : +v; }
+
+  // Live state of a Metra departure from stop si scheduled at `sched`:
+  // { delay } (secs), { canceled: true }, { skipped: true }, or null.
+  // ref = { trip: tripRef, p: pattern, i: index of si in p } when known.
+  function metraLive(si, sched, ref) {
+    var rt = metraRT();
+    if (!rt || rt.stale) return null;
+    if (ref && ref.trip && ref.trip.id) {
+      var T = rt.byTrip[ref.trip.id];
+      if (!T) return null;
+      var sd = serviceDay(ref.trip.off);
+      if (T.date && sd && T.date !== sd) return null;
+      if (T.rel === 3) return { canceled: true };
+      var stopId = D.stops[si][4], mySeq = ref.trip.seq ? ref.trip.seq[ref.i] : null, prev = null;
+      for (var k = 0; k < T.ups.length; k++) {
+        var u = T.ups[k];
+        var same = u.stop === stopId || (mySeq != null && u.seq != null && u.seq === mySeq);
+        if (same) {
+          if (u.rel === 1) return { skipped: true };
+          if (u.rel === 2) return null;
+          var d = u.depDelay != null ? u.depDelay : u.arrDelay != null ? u.arrDelay
+            : u.dep != null ? epochSecs(u.dep) - sched : u.arr != null ? epochSecs(u.arr) - sched : null;
+          return d == null ? null : { delay: d };
+        }
+        var before = mySeq != null && u.seq != null ? u.seq < mySeq
+          : u.stop && ref.p ? ref.p.s.slice(0, ref.i).some(function (x) { return D.stops[x][4] === u.stop; }) : false;
+        if (before && u.rel !== 1) prev = u;
+      }
+      if (!prev || prev.rel === 2) return null;
+      var pd = prev.depDelay != null ? prev.depDelay : prev.arrDelay;
+      return pd == null ? null : { delay: pd };
+    }
+    // Without the trip, take an update at this stop whose scheduled time matches.
+    var list = rt.byStop[D.stops[si][4]], best = null;
+    (list || []).forEach(function (x) { if (Math.abs(x.sched - sched) <= 90) best = x.pred - x.sched; });
+    return best == null ? null : { delay: best };
+  }
+  // Service day (YYYYMMDD) of a trip in frame `off` (see frames()).
+  function serviceDay(off) {
+    var q = queryMoment();
+    return off < 0 ? q.prevKey : off > 0 ? q.nextKey : q.key;
   }
 
   function fmtWait(s) { var m = Math.round(s / 60); return m <= 0 ? 'due' : m + ' min'; }
 
   // One line of live info for boarding `route` at stop si at scheduled `dep`.
-  function liveLine(route, si, dep, compact) { return soft(function () { return liveLineRaw(route, si, dep, compact); }); }
-  function liveLineRaw(route, si, dep, compact) {
+  function liveLine(route, si, dep, compact, ref) { return soft(function () { return liveLineRaw(route, si, dep, compact, ref); }); }
+  function liveLineRaw(route, si, dep, compact, ref) {
     if (!liveOn()) return '';
     var now = chicagoNow().t;
     if (route.agency === 'metra') {
-      var d = metraDelay(si, dep);
-      if (d == null) return '';
-      return d >= 120 ? '<span class="tr-rt late">Live: Metra ' + Math.round(d / 60) + ' min late</span>'
+      var m = metraLive(si, dep, ref);
+      if (!m) return '';
+      if (m.canceled) return '<span class="tr-rt late">Live: Metra says this train is canceled</span>';
+      if (m.skipped) return '<span class="tr-rt late">Live: this train will not stop here</span>';
+      return m.delay >= 120 ? '<span class="tr-rt late">Live: Metra ' + Math.round(m.delay / 60) + ' min late</span>'
         : '<span class="tr-rt">Live: Metra on time</span>';
     }
     if (route.agency !== 'cta') return '';
@@ -773,7 +837,7 @@
         step('walk', prev.arr, (from === prevStop ? 'Transfer at ' + name(from) : 'Walk ' + fmtMin(o.walks[n - 1]) + ' to ' + name(from)) +
           (wait >= 60 ? '<div class="tr-step-sub">Wait about ' + fmtMin(wait) + '</div>' : ''));
       }
-      var ln = liveLine(route, from, lg.dep, true);
+      var ln = liveLine(route, from, lg.dep, true, { trip: lg.trip, p: p, i: lg.i });
       step('ride', lg.dep, tag(route) + ' toward ' + esc(p.h) +
         '<div class="tr-step-sub">Ride ' + fmtMin(lg.arr - lg.dep) + ', get off at ' + name(p.s[lg.j]) + ' <span class="tr-nw">(' + fmtTime(lg.arr) + ')</span></div>' +
         (ln ? '<div class="tr-step-sub">' + ln + '</div>' : ''), route.color);
@@ -860,9 +924,9 @@
       html += '<h3>' + esc(name) + '</h3><table><tr><th>To downtown</th><th>Arrives Millennium</th><th>From downtown</th></tr>';
       for (var k = 0; k < Math.max(inb.length, outb.length); k++) {
         var a = inb[k], b = outb[k];
-        html += '<tr><td class="t">' + (a ? fmtTime(a.dep) + ' <span class="tr-muted">(' + fmtIn(a.dep - q.t) + ')</span>' + delayTag(si, a.dep) : '') + '</td>' +
+        html += '<tr><td class="t">' + (a ? fmtTime(a.dep) + ' <span class="tr-muted">(' + fmtIn(a.dep - q.t) + ')</span>' + delayTag(si, a.dep, a.ref) : '') + '</td>' +
           '<td class="t">' + (a ? fmtTime(a.arr) : '') + '</td>' +
-          '<td class="t">' + (b ? fmtTime(b.dep) + delayTag(si, b.dep) + ' <span class="tr-muted">leaves Millennium ' + fmtTime(b.origin) + '</span>' : '') + '</td></tr>';
+          '<td class="t">' + (b ? fmtTime(b.dep) + delayTag(si, b.dep, b.ref) + ' <span class="tr-muted">leaves Millennium ' + fmtTime(b.origin) + '</span>' : '') + '</td></tr>';
       }
       if (!inb.length && !outb.length) html += '<tr><td colspan="3" class="tr-muted">No trains in the next few hours.</td></tr>';
       html += '</table>';
@@ -870,12 +934,14 @@
     return html + rtNotes() + '<p class="tr-muted">' + (liveOn() ? 'Scheduled times, with live delays where Metra reports them.' : 'Scheduled times.') +
       ' See also <a href="https://metra.com/train-tracker">Metra Train Tracker</a>.</p></div>';
   }
-  function delayTag(si, dep) { return soft(function () { return delayTagRaw(si, dep); }); }
-  function delayTagRaw(si, dep) {
+  function delayTag(si, dep, ref) { return soft(function () { return delayTagRaw(si, dep, ref); }); }
+  function delayTagRaw(si, dep, ref) {
     if (!liveOn()) return '';
-    var d = metraDelay(si, dep);
-    if (d == null) return '';
-    return d >= 120 ? ' <span class="tr-rt late">+' + Math.round(d / 60) + ' min</span>' : ' <span class="tr-rt">on time</span>';
+    var m = metraLive(si, dep, ref);
+    if (!m) return '';
+    if (m.canceled) return ' <span class="tr-rt late">canceled</span>';
+    if (m.skipped) return ' <span class="tr-rt late">skips this stop</span>';
+    return m.delay >= 120 ? ' <span class="tr-rt late">+' + Math.round(m.delay / 60) + ' min</span>' : ' <span class="tr-rt">on time</span>';
   }
 
   // For Metra: trips from stop i (dep) to stop j (arr); outbound records the
@@ -884,7 +950,7 @@
     eachTrip(p, fr, T, HORIZON_S + 3600, function (tm, off) {
       var dep = (outbound ? tm.arr[i] : tm.dep[i]) + off;
       if (dep < T || dep > T + HORIZON_S + 3600) return;
-      out.push({ dep: dep, arr: tm.arr[j] + off, origin: tm.dep[0] + off });
+      out.push({ dep: dep, arr: tm.arr[j] + off, origin: tm.dep[0] + off, ref: { trip: tripRef(tm, off), p: p, i: i } });
     });
   }
   function dedupeDep(a) { return a.filter(function (x, i) { return i === 0 || x.dep !== a[i - 1].dep; }); }

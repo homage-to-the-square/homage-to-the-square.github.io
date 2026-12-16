@@ -248,6 +248,10 @@ def load_feed(name, data, today):
                 "dep": [d + off for d in dep],
                 "arr": [a + off for a in arr],
                 "shape": shape,
+                # GTFS trip_id and stop_sequence of each kept stop, so live
+                # GTFS-realtime updates can be matched to this exact trip.
+                "trip_id": tid,
+                "seqs": [sts[i][0] for i in keep],
             })
 
     # Shapes ---------------------------------------------------------------
@@ -348,13 +352,18 @@ def build(cache, today=None, out_path=None):
                     "f": t["flags"] if any(t["flags"]) else 0, "shape": shape, "t": [],
                 }
             # Trip encoding: [service, first departure (s), then per stop
-            # (arrival - previous departure), (departure - arrival)] all ints.
+            # (arrival - previous departure), (departure - arrival)] all ints;
+            # Metra trips then add [trip_id, [stop_sequence, ...]].
             enc = [svc_index[svc_key], t["dep"][0]]
             prev = t["dep"][0]
             for i in range(1, len(t["dep"])):
                 enc.append(t["arr"][i] - prev)
                 enc.append(t["dep"][i] - t["arr"][i])
                 prev = t["dep"][i]
+            # Metra's live feed (GTFS-realtime) is matched by trip: append the
+            # trip_id and the kept stops' stop_sequence numbers.
+            if feed == "metra":
+                enc += [t["trip_id"], t["seqs"]]
             p["t"].append(enc)
         for p in patterns.values():
             p["t"].sort(key=lambda e: e[1])
