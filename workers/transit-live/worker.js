@@ -5,7 +5,8 @@
  * the static site asks this Cloudflare Worker instead. The keys live in the
  * Worker's secrets and never reach the browser.
  *
- *   GET /cta/bus?stop=<GTFS stop_id>    CTA Bus Tracker predictions
+ *   GET /cta/bus?stop=<id>[,<id>...]    CTA Bus Tracker v3 predictions, up to
+ *                                       10 stops per call; each has `stp`
  *   GET /cta/train?stop=<GTFS stop_id>  CTA Train Tracker arrivals (platform id)
  *   GET /metra                          Metra Electric trip updates, as JSON
  *
@@ -51,37 +52,64 @@ function json(obj, status, headers) {
 }
 
 function stopParam(url) {
-  const s = url.searchParams.get('stop') || '';
-  if (!/^[A-Za-z0-9_-]{1,20}$/.test(s)) throw new Error('bad stop');
-  return s;
+  return stopList(url, 1)[0];
+}
+
+// "?stop=a,b,c" -> ['a', 'b', 'c'], at most `max` distinct ids.
+function stopList(url, max) {
+  const list = [...new Set((url.searchParams.get('stop') || '').split(',').map((s) => s.trim()).filter(Boolean))];
+  if (!list.length || list.length > max || !list.every((s) => /^[A-Za-z0-9_-]{1,20}$/.test(s))) throw new Error('bad stop');
+  return list;
+}
+
+const fresh = (key) => { const h = memo.get(key); return h && Date.now() - h.at < TTL_MS ? h : null; };
+function remember(key, body) {
+  memo.delete(key);
+  memo.set(key, { at: Date.now(), body });
+  if (memo.size > 500) memo.delete(memo.keys().next().value);
+}
+async function upstreamGet(upstream, kind) {
+  const r = await fetch(upstream, { headers: { 'User-Agent': 'transit-live-proxy/1.0' } });
+  if (!r.ok) throw new Error('upstream HTTP ' + r.status);
+  return kind === 'bytes' ? new Uint8Array(await r.arrayBuffer()) : r.json();
 }
 
 // Fetch with a short shared cache, so many page views cost one upstream call.
 async function cached(upstream, kind) {
-  const hit = memo.get(upstream);
-  if (hit && Date.now() - hit.at < TTL_MS) return hit.body;
-  const r = await fetch(upstream, { headers: { 'User-Agent': 'transit-live-proxy/1.0' } });
-  if (!r.ok) throw new Error('upstream HTTP ' + r.status);
-  const body = kind === 'bytes' ? new Uint8Array(await r.arrayBuffer()) : await r.json();
-  memo.set(upstream, { at: Date.now(), body });
-  if (memo.size > 500) memo.delete(memo.keys().next().value);
+  const hit = fresh(upstream);
+  if (hit) return hit.body;
+  const body = await upstreamGet(upstream, kind);
+  remember(upstream, body);
   return body;
 }
 
+// Bus Tracker v3 answers up to 10 stops in one call. Each stop's answer is
+// remembered on its own, so a request asks CTA only about the stops not
+// asked about in the last TTL_MS, and all of those in a single call.
 async function ctaBus(url, env) {
   if (!env.CTA_BUS_KEY) throw new Error('CTA_BUS_KEY not set');
-  const stop = stopParam(url);
-  const j = await cached('https://www.ctabustracker.com/bustime/api/v2/getpredictions?format=json&key=' +
-    encodeURIComponent(env.CTA_BUS_KEY) + '&stpid=' + stop);
-  const res = j['bustime-response'] || {};
-  // "No service scheduled" / "No arrival times" come back as errors and just
-  // mean no buses; anything else (bad key, daily limit) is a real failure.
-  const errs = (res.error || []).map((e) => e.msg || '');
-  if (!res.prd && errs.some((m) => !/no (service|arrival|data)/i.test(m))) throw new Error('CTA Bus Tracker: ' + errs.join('; '));
-  return {
-    at: Date.now(),
-    prd: (res.prd || []).map((p) => ({ rt: p.rt, des: p.des, t: p.prdtm, dly: !!p.dly })),
-  };
+  const stops = stopList(url, 10);
+  const stale = stops.filter((s) => !fresh('bus:' + s));
+  if (stale.length) {
+    const j = await upstreamGet('https://www.ctabustracker.com/bustime/api/v3/getpredictions?format=json&key=' +
+      encodeURIComponent(env.CTA_BUS_KEY) + '&stpid=' + stale.join(','));
+    const res = j['bustime-response'] || {};
+    // An error naming a stop ("No arrival times", "No service scheduled",
+    // "Invalid parameter provided") just means no buses there. One that names
+    // no stop (bad key, daily limit exceeded) is about the whole request.
+    const errs = (res.error || []).filter((e) => !e.stpid && !/no (service|arrival|data)/i.test(e.msg || ''));
+    if (!res.prd && errs.length) throw new Error('CTA Bus Tracker: ' + errs.map((e) => e.msg).join('; '));
+    const by = {};
+    stale.forEach((s) => { by[s] = []; });
+    (res.prd || []).forEach((p) => {
+      // dyn: 1 canceled, 4 drop-off only, 12 canceled (not shown to riders).
+      if ([1, 4, 12].includes(Number(p.dyn))) return;
+      const s = String(p.stpid);
+      (by[s] = by[s] || []).push({ stp: s, rt: p.rt, des: p.des, t: p.prdtm, dly: p.dly === true || p.dly === 'true' });
+    });
+    stale.forEach((s) => remember('bus:' + s, by[s]));
+  }
+  return { at: Date.now(), prd: stops.flatMap((s) => (fresh('bus:' + s) || { body: [] }).body) };
 }
 
 async function ctaTrain(url, env) {

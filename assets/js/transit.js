@@ -459,19 +459,60 @@
 
   function liveOn() { return !!LIVE_URL && isNow() && D && D.stops[0] && D.stops[0].length > 4; }
 
+  function rtEntry(key) {
+    rtUsed[key] = 1;
+    return rt[key] || (rt[key] = { at: 0, busy: false, data: null, err: null });
+  }
+  function rtStale(e) { return !e.busy && Date.now() - e.at > RT_TTL_MS; }
+  function rtDone(e, data, err) { e.data = data; e.err = err; e.at = Date.now(); e.busy = false; }
+  function liveFetch(path) {
+    return fetch(LIVE_URL + path).then(function (r) {
+      return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j; });
+    });
+  }
+  function errMsg(err) { return (err && err.message) || 'network error'; }
+
   function rtGet(key, path, parse) {
     if (!liveOn()) return null;
-    var e = rt[key] || (rt[key] = { at: 0, busy: false, data: null, err: null });
-    rtUsed[key] = 1;
-    if (!e.busy && Date.now() - e.at > RT_TTL_MS) {
+    var e = rtEntry(key);
+    if (rtStale(e)) {
       e.busy = true;
-      fetch(LIVE_URL + path).then(function (r) {
-        return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j; });
-      }).then(function (j) { e.data = parse(j); e.err = null; })
-        .catch(function (err) { e.err = (err && err.message) || 'network error'; e.data = null; })
-        .then(function () { e.at = Date.now(); e.busy = false; rtChanged(); });
+      liveFetch(path).then(parse)
+        .then(function (d) { rtDone(e, d, null); }, function (err) { rtDone(e, null, errMsg(err)); })
+        .then(rtChanged);
     }
     return e.data;
+  }
+
+  // Bus Tracker answers up to 10 stops per request, so the bus stops one
+  // render asks about are gathered and fetched together just after it.
+  var busWant = {}, busTimer = null;
+  function busGet(id) {
+    if (!liveOn()) return null;
+    var e = rtEntry('cta-bus:' + id);
+    if (rtStale(e)) {
+      e.busy = true;
+      busWant[id] = 1;
+      if (!busTimer) busTimer = setTimeout(busFlush, 0);
+    }
+    return e.data;
+  }
+  function busFlush() {
+    busTimer = null;
+    var ids = Object.keys(busWant);
+    busWant = {};
+    for (var i = 0; i < ids.length; i += 10) busBatch(ids.slice(i, i + 10));
+  }
+  function busBatch(ids) {
+    liveFetch('/cta/bus?stop=' + ids.map(encodeURIComponent).join(',')).then(function (j) {
+      var by = {};
+      (j.prd || []).forEach(function (p) { (by[p.stp] = by[p.stp] || []).push(p); });
+      return ids.map(function (id) { return ctaParse({ prd: by[id] || [] }); });
+    }).then(function (lists) {
+      ids.forEach(function (id, k) { rtDone(rt['cta-bus:' + id], lists[k], null); });
+    }, function (err) {
+      ids.forEach(function (id) { rtDone(rt['cta-bus:' + id], null, errMsg(err)); });
+    }).then(rtChanged);
   }
 
   var rtTimer = null;
@@ -499,12 +540,14 @@
 
   // Live predictions for a CTA stop: [{rt, des, secs, dly}] or null.
   function ctaPreds(route, si) {
-    var id = D.stops[si][4], kind = route.mode === 'rail' ? 'train' : 'bus';
-    return rtGet('cta-' + kind + ':' + id, '/cta/' + kind + '?stop=' + encodeURIComponent(id), function (j) {
-      return (j.prd || []).map(function (x) { return { rt: x.rt, des: x.des, secs: wallSecs(x.t), dly: x.dly }; })
-        .filter(function (x) { return x.secs != null; })
-        .sort(function (a, b) { return a.secs - b.secs; });
-    });
+    var id = String(D.stops[si][4]);
+    if (route.mode !== 'rail') return busGet(id);
+    return rtGet('cta-train:' + id, '/cta/train?stop=' + encodeURIComponent(id), ctaParse);
+  }
+  function ctaParse(j) {
+    return (j.prd || []).map(function (x) { return { rt: x.rt, des: x.des, secs: wallSecs(x.t), dly: x.dly }; })
+      .filter(function (x) { return x.secs != null; })
+      .sort(function (a, b) { return a.secs - b.secs; });
   }
 
   // Metra: stop_id -> [{pred, sched}] (secs), from all Metra Electric trips.

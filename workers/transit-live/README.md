@@ -42,4 +42,14 @@ and push. Until this is set, the page shows schedules only.
 
 Open `https://transit-live.<your-subdomain>.workers.dev/cta/train?stop=30212`
 (Monroe, Red Line) in a browser: you should get JSON with a `prd` list.
+`/cta/bus?stop=1515,2501` should list buses at both stops (each has `stp`).
 `/metra` should list Metra Electric trips with their stop updates.
+
+## How many requests
+
+Buses use Bus Tracker API v3, which takes up to 10 stops per call; the page
+sends all the bus stops it is showing in one request, at most every 30 s, and
+only while the tab is visible and "Leave: Now" is set. The Worker remembers
+each stop for 20 s, so viewers of the same stop usually share one call. One
+open tab costs about 120 Bus Tracker calls an hour; a key's default cap is
+100,000 a day.
