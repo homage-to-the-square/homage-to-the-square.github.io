@@ -54,12 +54,39 @@ each stop for 40 s, so viewers of the same stop usually share one call. One
 open tab costs about 80 Bus Tracker calls an hour; a key's default cap is
 100,000 a day.
 
+## Daily CTA budget (stops at 90%)
+
+Each CTA key may make 100,000 requests a day, reset at midnight Chicago
+time. The Worker counts every request it sends to CTA, per key (answers it
+reuses from its 40-second memory are free), and once a key reaches 90,000
+for the day it stops asking CTA until midnight. The page then says live
+times for that feed are paused for the rest of the day and keeps showing
+schedules; it checks again every 30 minutes.
+
+Cloudflare runs several copies of the Worker, so the count is shared through
+a small D1 database. Set it up once in the Cloudflare dashboard:
+
+1. **Storage & databases → D1 SQL database → Create**, name it
+   `transit-live-usage`.
+2. Open the `transit-live` Worker: **Settings → Bindings → Add → D1
+   database**. Variable name `USAGE_DB`, database `transit-live-usage`.
+   Deploy.
+
+The Worker creates its table itself. Without the binding each copy only
+counts its own requests, which is a much weaker guard.
+
+Check the count at `/usage`, e.g.
+`https://transit-live.<your-subdomain>.workers.dev/usage`:
+`shared_count: true` means the database is in use.
+
 ## When something fails
 
 Each feed (CTA bus, CTA train, Metra) fails on its own; the page keeps
 showing schedules, the map and the other feeds.
 
 - A missing key answers `503 {"error": "CTA_BUS_KEY not set", "off": true}`.
+- Past the daily budget the Worker answers `503 {"error": ..., "paused": true}`
+  (or a cached answer under 3 minutes old).
   The page notes that feed is not set up and stops asking for it until the
   page is reloaded.
 - If CTA or Metra is down, slow (8 s timeout) or sends something unreadable,

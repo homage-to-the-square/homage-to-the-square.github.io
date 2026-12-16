@@ -1,9 +1,10 @@
 """Build the compact schedule file used by the U of C transit page.
 
 Downloads the public GTFS schedules for Metra, CTA and UChicago's UGo
-shuttles (published through Passio), keeps only the routes that serve
-Hyde Park and downtown, trims every trip to the Hyde Park <-> downtown
-area, and writes assets/transit/schedule.json.
+shuttles (published through Passio), trims every trip to the area in BBOX
+(Hyde Park to downtown), keeps every CTA route and the chosen Metra lines
+that still have a trip with two or more stops there, and writes
+assets/transit/schedule.json.
 
 Standard library only, so it runs in GitHub Actions without installs.
 
@@ -29,10 +30,9 @@ FEEDS = {
     "ugo": "https://passio3.com/chicago/passioTransit/gtfs/google_transit.zip",
 }
 
-# Routes to keep, by feed. Values are route_short_name (or route_id for
-# rail), matched case-sensitively.
-METRA_ROUTES = {"ME"}
-CTA_ROUTES = {"2", "3", "4", "6", "15", "28", "55", "171", "172", "192", "J14", "G", "Red"}
+# Metra lines to keep (route_id) and how to label them. Every CTA bus and
+# train route is kept if one of its trips has two or more stops in BBOX.
+METRA_ROUTES = {"ME": "Metra Electric", "RI": "Rock Island", "SWS": "SouthWest Service"}
 UGO_SKIP = {"Move In Charter"}  # route_long_name of UGo routes to ignore
 
 # 71st St up to Division St, from just west of Ashland Ave (1600 W) to the
@@ -122,8 +122,6 @@ def load_feed(name, data, today):
         short, rid, long_ = r.get("route_short_name", ""), r["route_id"], r.get("route_long_name", "")
         if name == "metra" and rid not in METRA_ROUTES:
             continue
-        if name == "cta" and short not in CTA_ROUTES and rid not in CTA_ROUTES:
-            continue
         if name == "ugo" and long_ in UGO_SKIP:
             continue
         mode = "rail" if r.get("route_type") in ("1", "2") else "bus"
@@ -139,13 +137,13 @@ def load_feed(name, data, today):
             "mode": mode,
         }
     if name == "cta":
-        # CTA's own colors for the two L lines read better than the feed's.
-        for rid, label in (("G", "Green Line"), ("Red", "Red Line")):
-            if rid in routes:
-                routes[rid]["short"] = label
-    if name == "metra":
+        # 'L' lines have no short name in the feed; use "Red Line", "Brown Line".
         for r in routes.values():
-            r["short"], r["long"] = "Metra Electric", "Metra Electric"
+            if r["mode"] == "rail" and r["long"]:
+                r["short"] = r["long"]
+    if name == "metra":
+        for rid, r in routes.items():
+            r["short"] = r["long"] = METRA_ROUTES[rid]
 
     trips = {}
     for t in rows(zf, "trips.txt"):
@@ -297,8 +295,8 @@ def interpolate(sts, times):
     return out
 
 
-def build(cache):
-    today = dt.date.today()
+def build(cache, today=None, out_path=None):
+    today = today or dt.date.today()
     data = {
         "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
         "routes": [], "stops": [], "services": [], "patterns": [], "shapes": [],
@@ -317,10 +315,15 @@ def build(cache):
 
     for feed, url in FEEDS.items():
         g = load_feed(feed, fetch(feed, url, cache), today)
+        # Only routes with a trip left in the area.
+        used = {t["route"] for t in g["trips"]}
         route_index = {}
         for rid, r in g["routes"].items():
+            if rid not in used:
+                continue
             route_index[rid] = len(data["routes"])
             data["routes"].append(r)
+        print(f"[{feed}] {len(route_index)} routes in the area", file=sys.stderr)
 
         patterns = {}
         for t in g["trips"]:
@@ -358,7 +361,7 @@ def build(cache):
             data["patterns"].append(p)
         print(f"[{feed}] {len(patterns)} patterns", file=sys.stderr)
 
-    out = os.path.normpath(OUT)
+    out = os.path.normpath(out_path or OUT)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     # Keep the old file (and its timestamp) when nothing else changed, so
     # the scheduled workflow only commits real schedule changes.
@@ -378,4 +381,7 @@ def build(cache):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--cache", help="directory to read/write downloaded GTFS zips")
-    build(ap.parse_args().cache)
+    ap.add_argument("--today", help="build as of this date (YYYY-MM-DD), for testing with older feeds")
+    ap.add_argument("--out", help="write here instead of assets/transit/schedule.json")
+    a = ap.parse_args()
+    build(a.cache, dt.date.fromisoformat(a.today) if a.today else None, a.out)

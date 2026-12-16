@@ -9,9 +9,12 @@
  *                                       10 stops per call; each has `stp`
  *   GET /cta/train?stop=<GTFS stop_id>  CTA Train Tracker arrivals (platform id)
  *   GET /metra                          Metra Electric trip updates, as JSON
+ *   GET /usage                          today's CTA request counts and the cap
  *
  * Secrets (wrangler secret put ...): CTA_BUS_KEY, CTA_TRAIN_KEY, METRA_TOKEN.
  * Vars (wrangler.toml): ALLOWED_ORIGINS, METRA_TRIPUPDATES_URL.
+ * Optional D1 binding USAGE_DB: shares the daily CTA request count between
+ * all copies of the Worker (see "Daily CTA budget" below).
  * See README.md for setup. Free plan: 100,000 requests a day.
  *
  * Each feed fails on its own. A missing key answers 503 {error, off: true}
@@ -30,13 +33,103 @@ const memo = new Map();        // per-isolate cache: url -> {at, body}
 
 // A feed that is not set up (its key is missing): not worth retrying.
 class Off extends Error {}
+// A feed paused for the rest of the Chicago day to stay within CTA's limit.
+class Paused extends Error {}
+
+// ---------------------------------------------------------------------------
+// Daily CTA budget. Each CTA key may make 100,000 requests a day (Bus Tracker
+// and Train Tracker guides), reset at midnight Chicago time. Every request
+// this Worker sends to CTA is counted per key, and at STOP_AT (90%) it stops
+// asking CTA until midnight. Cached answers cost nothing and are not counted.
+//
+// Cloudflare runs several copies of the Worker, each with its own memory, so
+// with a D1 database bound as USAGE_DB each copy adds its count to a shared
+// table every FLUSH_MS (or FLUSH_EVERY requests) and reads back the total.
+// Without USAGE_DB each copy only knows its own count, which is a much weaker
+// guard: bind the database.
+const CTA_DAILY_LIMIT = 100000;
+const STOP_AT = Math.floor(CTA_DAILY_LIMIT * 0.9);
+const FLUSH_MS = 15000, FLUSH_EVERY = 25;
+const APIS = ['bus', 'train'];
+const usage = { day: '', total: { bus: 0, train: 0 }, pending: { bus: 0, train: 0 }, syncedAt: 0, syncing: null, tableReady: false };
+
+function chicagoParts(now) {
+  const p = {};
+  for (const x of new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(now)) p[x.type] = x.value;
+  return p;
+}
+function chicagoDay(now = Date.now()) { const p = chicagoParts(now); return p.year + '-' + p.month + '-' + p.day; }
+function secsToChicagoMidnight(now = Date.now()) {
+  const p = chicagoParts(now);
+  return 86400 - (+p.hour * 3600 + +p.minute * 60 + +p.second);
+}
+function rollDay() {
+  const day = chicagoDay();
+  if (usage.day !== day) {
+    usage.day = day;
+    for (const a of APIS) { usage.total[a] = 0; usage.pending[a] = 0; }
+    usage.syncedAt = 0;
+  }
+}
+const used = (api) => usage.total[api] + usage.pending[api];
+
+// Call before each request to CTA: throws Paused once the day's budget is
+// used up, otherwise counts the request.
+async function spend(api, env, ctx) {
+  rollDay();
+  // Make sure this copy has heard the shared total recently before deciding.
+  if (env.USAGE_DB && Date.now() - usage.syncedAt > FLUSH_MS) await sync(env).catch(() => {});
+  if (used(api) >= STOP_AT) {
+    const h = Math.ceil(secsToChicagoMidnight() / 3600);
+    throw new Paused('paused for today to stay within CTA\'s daily request limit; back after midnight, in about ' + h + ' h');
+  }
+  usage.pending[api]++;
+  if (env.USAGE_DB && usage.pending.bus + usage.pending.train >= FLUSH_EVERY) {
+    const p = sync(env).catch(() => {});
+    if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+  }
+}
+
+// Adds this copy's pending counts to the shared table and reads the totals.
+function sync(env) {
+  if (usage.syncing) return usage.syncing;
+  usage.syncing = (async () => {
+    const db = env.USAGE_DB, day = usage.day;
+    if (!usage.tableReady) {
+      await db.prepare('CREATE TABLE IF NOT EXISTS cta_usage (day TEXT NOT NULL, api TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, api))').run();
+      await db.prepare('DELETE FROM cta_usage WHERE day < ?').bind(chicagoDay(Date.now() - 8 * 86400000)).run();
+      usage.tableReady = true;
+    }
+    const add = { ...usage.pending };
+    const res = await db.batch(APIS.map((a) => add[a] > 0
+      ? db.prepare('INSERT INTO cta_usage (day, api, n) VALUES (?, ?, ?) ON CONFLICT (day, api) DO UPDATE SET n = n + excluded.n RETURNING n').bind(day, a, add[a])
+      : db.prepare('SELECT n FROM cta_usage WHERE day = ? AND api = ?').bind(day, a)));
+    if (usage.day !== day) return;          // the day changed while we waited
+    APIS.forEach((a, i) => {
+      const row = res[i] && res[i].results && res[i].results[0];
+      usage.pending[a] -= add[a];
+      usage.total[a] = row ? Number(row.n) || 0 : usage.total[a] + add[a];
+    });
+    usage.syncedAt = Date.now();
+  })().finally(() => { usage.syncing = null; });
+  return usage.syncing;
+}
+
+async function usageReport(env) {
+  rollDay();
+  if (env.USAGE_DB) await sync(env).catch(() => {});
+  const out = { day: usage.day, limit: CTA_DAILY_LIMIT, stop_at: STOP_AT, shared_count: !!env.USAGE_DB };
+  for (const a of APIS) out[a] = { used: used(a), paused: used(a) >= STOP_AT };
+  return out;
+}
 function needKey(env, name) {
   if (!env[name]) throw new Off(name + ' not set');
   return env[name];
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const origin = request.headers.get('Origin') || '';
     const allowed = (env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
     const cors = {
@@ -51,13 +144,15 @@ export default {
 
     const url = new URL(request.url);
     try {
-      if (url.pathname === '/cta/bus') return json(await ctaBus(url, env), 200, cors);
-      if (url.pathname === '/cta/train') return json(await ctaTrain(url, env), 200, cors);
+      if (url.pathname === '/cta/bus') return json(await ctaBus(url, env, ctx), 200, cors);
+      if (url.pathname === '/cta/train') return json(await ctaTrain(url, env, ctx), 200, cors);
       if (url.pathname === '/metra') return json(await metra(env), 200, cors);
+      if (url.pathname === '/usage') return json(await usageReport(env), 200, cors);
       return json({ error: 'not found' }, 404, cors);
     } catch (e) {
       const error = String((e && e.message) || e);
       if (e instanceof Off) return json({ error, off: true }, 503, cors);
+      if (e instanceof Paused) return json({ error, paused: true }, 503, cors);
       return json({ error }, 502, cors);
     }
   },
@@ -103,10 +198,11 @@ async function upstreamGet(upstream, kind) {
 
 // Fetch with a short shared cache, so many page views cost one upstream call.
 // If the upstream call fails, an answer up to STALE_MS old is used instead.
-async function cached(upstream, kind) {
+async function cached(upstream, kind, beforeUpstream) {
   const hit = fresh(upstream);
   if (hit) return hit.body;
   try {
+    if (beforeUpstream) await beforeUpstream();
     const body = await upstreamGet(upstream, kind);
     remember(upstream, body);
     return body;
@@ -120,17 +216,18 @@ async function cached(upstream, kind) {
 // Bus Tracker v3 answers up to 10 stops in one call. Each stop's answer is
 // remembered on its own, so a request asks CTA only about the stops not
 // asked about in the last TTL_MS, and all of those in a single call.
-async function ctaBus(url, env) {
+async function ctaBus(url, env, ctx) {
   const key = needKey(env, 'CTA_BUS_KEY');
   const stops = stopList(url, 10);
   const stale = stops.filter((s) => !fresh('bus:' + s));
   if (stale.length) {
     let j;
     try {
+      await spend('bus', env, ctx);
       j = await upstreamGet('https://www.ctabustracker.com/bustime/api/v3/getpredictions?format=json&key=' +
         encodeURIComponent(key) + '&stpid=' + stale.join(','));
     } catch (e) {
-      // CTA unreachable: fall back to recent answers if every stop has one.
+      // CTA unreachable (or paused): fall back to recent answers if every stop has one.
       if (stale.every((s) => fresh('bus:' + s, STALE_MS))) return busAnswer(stops, STALE_MS);
       throw e;
     }
@@ -156,11 +253,11 @@ function busAnswer(stops, maxAge) {
   return { at: Date.now(), prd: stops.flatMap((s) => (fresh('bus:' + s, maxAge) || { body: [] }).body) };
 }
 
-async function ctaTrain(url, env) {
+async function ctaTrain(url, env, ctx) {
   const key = needKey(env, 'CTA_TRAIN_KEY');
   const stop = stopParam(url);
   const j = await cached('https://lapi.transitchicago.com/api/1.0/ttarrivals.aspx?outputType=JSON&key=' +
-    encodeURIComponent(key) + '&stpid=' + stop);
+    encodeURIComponent(key) + '&stpid=' + stop, 'json', () => spend('train', env, ctx));
   const tt = j.ctatt || {};
   // errCd 0 is OK; others: 101 bad key, 102 daily limit, 108 bad stop, ...
   if (tt.errCd != null && String(tt.errCd) !== '0') throw new Error('CTA Train Tracker: ' + (tt.errNm || 'error ' + tt.errCd));

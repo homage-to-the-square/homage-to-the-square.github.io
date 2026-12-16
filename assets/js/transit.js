@@ -394,7 +394,14 @@
     // Transfer trips that arrive much later than the fastest option are noise.
     var fastest = Math.min.apply(null, running.concat(xfer.filter(function (g) { return !g.off; }))
       .map(function (g) { return g.best.arrive; }).concat([T + walkOnly]));
-    xfer = xfer.filter(function (g) { return g.best.arrive <= fastest + 30 * 60 && !running.some(function (x) { return beats(x, g); }); })
+    // Direct rides to compare against: each route's first trip and its later
+    // departures, so a transfer is dropped when simply catching a later
+    // direct trip does as well (e.g. a short ride to a station you can walk to).
+    var directTrips = [];
+    running.forEach(function (x) {
+      [x.best].concat(x.later).forEach(function (o) { directTrips.push({ routes: x.routes, best: o }); });
+    });
+    xfer = xfer.filter(function (g) { return g.best.arrive <= fastest + 30 * 60 && !directTrips.some(function (x) { return beats(x, g); }); })
       .sort(function (x, y) { return x.off - y.off || x.best.arrive - y.best.arrive; });
     xfer = xfer.filter(function (g, n) {
       return !xfer.slice(0, n).some(function (x) { return !x.off && beats(x, g); });
@@ -467,8 +474,9 @@
   // leaves its stops schedule-only, keeps a recent answer for up to RT_KEEP_MS,
   // and is retried later and later (RT_RETRY_MS doubling up to RT_RETRY_MAX_MS).
   // A feed the Worker says is not set up (missing key) is not asked again.
-  var RT_KEEP_MS = 3 * 60000, RT_RETRY_MS = 90000, RT_RETRY_MAX_MS = 10 * 60000, RT_TIMEOUT_MS = 12000;
+  var RT_KEEP_MS = 3 * 60000, RT_RETRY_MS = 90000, RT_RETRY_MAX_MS = 10 * 60000, RT_TIMEOUT_MS = 12000, RT_PAUSED_RETRY_MS = 30 * 60000;
   var rtOff = {};            // feed -> reason, for feeds that are not set up
+  var rtPausedUntil = {};    // feed -> time; the Worker paused it for the day
   var RT_FEEDS = { 'cta-bus': 'CTA bus times', 'cta-train': 'CTA train times', metra: 'Metra delays' };
   function rtFeed(key) { return key.split(':')[0]; }
 
@@ -477,16 +485,21 @@
     return rt[key] || (rt[key] = { at: 0, okAt: 0, wait: 0, busy: false, data: null, err: null });
   }
   function rtStale(key, e) {
-    return !rtOff[rtFeed(key)] && !e.busy && Date.now() - e.at > (e.err ? e.wait : RT_TTL_MS);
+    var f = rtFeed(key);
+    if (rtOff[f] || Date.now() < (rtPausedUntil[f] || 0)) return false;
+    return !e.busy && Date.now() - e.at > (e.err ? e.wait : RT_TTL_MS);
   }
   function rtDone(key, e, data, err) {
     var now = Date.now();
     e.at = now;
     e.busy = false;
-    if (!err) { e.data = data; e.err = null; e.okAt = now; e.wait = 0; return; }
+    if (!err) { e.data = data; e.err = null; e.okAt = now; e.wait = 0; delete rtPausedUntil[rtFeed(key)]; return; }
     e.err = errMsg(err);
     if (err.off) rtOff[rtFeed(key)] = e.err;
+    // The whole feed is paused, not just this stop.
+    if (err.paused) rtPausedUntil[rtFeed(key)] = now + RT_PAUSED_RETRY_MS;
     if (now - e.okAt > RT_KEEP_MS) e.data = null;
+    // Paused for the day to stay within CTA's limit: look again now and then.
     e.wait = Math.min(Math.max(2 * e.wait, RT_RETRY_MS), RT_RETRY_MAX_MS);
   }
   function liveFetch(path) {
@@ -499,6 +512,7 @@
         if (!r.ok || !j) {
           var err = new Error((j && j.error) || 'HTTP ' + r.status);
           err.off = !!(j && j.off);
+          err.paused = !!(j && j.paused);
           throw err;
         }
         return j;
@@ -561,6 +575,7 @@
       var f = rtFeed(k), e = rt[k];
       if (seen[f] || !e) return;
       if (rtOff[f]) seen[f] = '<p class="tr-muted">Live ' + RT_FEEDS[f] + ' are not set up (' + esc(rtOff[f]) + '), so those are schedule-only.</p>';
+      else if (rtPausedUntil[f] && !e.data) seen[f] = '<p class="tr-muted">Live ' + RT_FEEDS[f] + ' are paused for the rest of the day to stay within CTA\u2019s daily request limit, so those are schedule-only.</p>';
       else if (e.err && !e.data) seen[f] = '<p class="tr-warn">Live ' + RT_FEEDS[f] + ' unavailable right now (' + esc(e.err) + '); showing schedules and trying again.</p>';
     });
     return Object.keys(seen).map(function (f) { return seen[f]; }).join('');
