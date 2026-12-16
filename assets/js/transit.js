@@ -461,26 +461,59 @@
 
   function liveOn() { return !!LIVE_URL && isNow() && D && D.stops[0] && D.stops[0].length > 4; }
 
+  // Each feed (CTA bus, CTA train, Metra) fails on its own: a failed request
+  // leaves its stops schedule-only, keeps a recent answer for up to RT_KEEP_MS,
+  // and is retried later and later (RT_RETRY_MS doubling up to RT_RETRY_MAX_MS).
+  // A feed the Worker says is not set up (missing key) is not asked again.
+  var RT_KEEP_MS = 3 * 60000, RT_RETRY_MS = 90000, RT_RETRY_MAX_MS = 10 * 60000, RT_TIMEOUT_MS = 12000;
+  var rtOff = {};            // feed -> reason, for feeds that are not set up
+  var RT_FEEDS = { 'cta-bus': 'CTA bus times', 'cta-train': 'CTA train times', metra: 'Metra delays' };
+  function rtFeed(key) { return key.split(':')[0]; }
+
   function rtEntry(key) {
     rtUsed[key] = 1;
-    return rt[key] || (rt[key] = { at: 0, busy: false, data: null, err: null });
+    return rt[key] || (rt[key] = { at: 0, okAt: 0, wait: 0, busy: false, data: null, err: null });
   }
-  function rtStale(e) { return !e.busy && Date.now() - e.at > RT_TTL_MS; }
-  function rtDone(e, data, err) { e.data = data; e.err = err; e.at = Date.now(); e.busy = false; }
+  function rtStale(key, e) {
+    return !rtOff[rtFeed(key)] && !e.busy && Date.now() - e.at > (e.err ? e.wait : RT_TTL_MS);
+  }
+  function rtDone(key, e, data, err) {
+    var now = Date.now();
+    e.at = now;
+    e.busy = false;
+    if (!err) { e.data = data; e.err = null; e.okAt = now; e.wait = 0; return; }
+    e.err = errMsg(err);
+    if (err.off) rtOff[rtFeed(key)] = e.err;
+    if (now - e.okAt > RT_KEEP_MS) e.data = null;
+    e.wait = Math.min(Math.max(2 * e.wait, RT_RETRY_MS), RT_RETRY_MAX_MS);
+  }
   function liveFetch(path) {
-    return fetch(LIVE_URL + path).then(function (r) {
-      return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j; });
-    });
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = ctl && setTimeout(function () { ctl.abort(); }, RT_TIMEOUT_MS);
+    return fetch(LIVE_URL + path, ctl ? { signal: ctl.signal } : {}).then(function (r) {
+      return r.text().then(function (t) {
+        var j = null;
+        try { j = JSON.parse(t); } catch (e) { /* not JSON: an error page */ }
+        if (!r.ok || !j) {
+          var err = new Error((j && j.error) || 'HTTP ' + r.status);
+          err.off = !!(j && j.off);
+          throw err;
+        }
+        return j;
+      });
+    }, function (e) {
+      throw new Error(e && e.name === 'AbortError' ? 'no answer in time' : 'could not reach the live server');
+    }).then(function (j) { clearTimeout(timer); return j; }, function (e) { clearTimeout(timer); throw e; });
   }
   function errMsg(err) { return (err && err.message) || 'network error'; }
 
   function rtGet(key, path, parse) {
     if (!liveOn()) return null;
     var e = rtEntry(key);
-    if (rtStale(e)) {
+    if (rtStale(key, e)) {
       e.busy = true;
       liveFetch(path).then(parse)
-        .then(function (d) { rtDone(e, d, null); }, function (err) { rtDone(e, null, errMsg(err)); })
+        .then(function (d) { rtDone(key, e, d, null); }, function (err) { rtDone(key, e, null, err); })
         .then(rtChanged);
     }
     return e.data;
@@ -491,8 +524,8 @@
   var busWant = {}, busTimer = null;
   function busGet(id) {
     if (!liveOn()) return null;
-    var e = rtEntry('cta-bus:' + id);
-    if (rtStale(e)) {
+    var key = 'cta-bus:' + id, e = rtEntry(key);
+    if (rtStale(key, e)) {
       e.busy = true;
       busWant[id] = 1;
       if (!busTimer) busTimer = setTimeout(busFlush, 0);
@@ -508,21 +541,44 @@
   function busBatch(ids) {
     liveFetch('/cta/bus?stop=' + ids.map(encodeURIComponent).join(',')).then(function (j) {
       var by = {};
-      (j.prd || []).forEach(function (p) { (by[p.stp] = by[p.stp] || []).push(p); });
+      arr(j && j.prd).forEach(function (p) { if (p) (by[p.stp] = by[p.stp] || []).push(p); });
       return ids.map(function (id) { return ctaParse({ prd: by[id] || [] }); });
     }).then(function (lists) {
-      ids.forEach(function (id, k) { rtDone(rt['cta-bus:' + id], lists[k], null); });
+      ids.forEach(function (id, k) { rtDone('cta-bus:' + id, rt['cta-bus:' + id], lists[k], null); });
     }, function (err) {
-      ids.forEach(function (id) { rtDone(rt['cta-bus:' + id], null, errMsg(err)); });
+      ids.forEach(function (id) { rtDone('cta-bus:' + id, rt['cta-bus:' + id], null, err); });
     }).then(rtChanged);
+  }
+
+  // Notes on the feeds the current render used that have no live data: one
+  // line per feed, so a failing feed never hides the others.
+  function rtNotes() {
+    if (!liveOn()) return '';
+    var seen = {};
+    Object.keys(rtUsed).forEach(function (k) {
+      var f = rtFeed(k), e = rt[k];
+      if (seen[f] || !e) return;
+      if (rtOff[f]) seen[f] = '<p class="tr-muted">Live ' + RT_FEEDS[f] + ' are not set up (' + esc(rtOff[f]) + '), so those are schedule-only.</p>';
+      else if (e.err && !e.data) seen[f] = '<p class="tr-warn">Live ' + RT_FEEDS[f] + ' unavailable right now (' + esc(e.err) + '); showing schedules and trying again.</p>';
+    });
+    return Object.keys(seen).map(function (f) { return seen[f]; }).join('');
+  }
+
+  // Runs fn; if live data trips it up, shows nothing instead of breaking the
+  // schedule it would have been added to.
+  function soft(fn) {
+    try { return fn(); } catch (e) {
+      if (window.console) console.warn('transit live data:', e);
+      return '';
+    }
   }
 
   var rtTimer = null;
   function rtChanged() {
     clearTimeout(rtTimer);
     rtTimer = setTimeout(function () {
-      if (state.tab !== 'ugo') render();
-      refreshPopup();
+      if (state.tab !== 'ugo') soft(render);
+      soft(refreshPopup);
     }, 150);
   }
   function refreshPopup() {
@@ -546,8 +602,12 @@
     if (route.mode !== 'rail') return busGet(id);
     return rtGet('cta-train:' + id, '/cta/train?stop=' + encodeURIComponent(id), ctaParse);
   }
+  // A list from the Worker, or [] if it is not one.
+  function arr(a) { return Array.isArray(a) ? a : []; }
+  // Rows that are not usable are skipped one by one; the rest still count.
   function ctaParse(j) {
-    return (j.prd || []).map(function (x) { return { rt: x.rt, des: x.des, secs: wallSecs(x.t), dly: x.dly, sch: x.sch, app: x.app }; })
+    return arr(j && j.prd).filter(function (x) { return x && typeof x === 'object'; })
+      .map(function (x) { return { rt: String(x.rt), des: x.des, secs: wallSecs(x.t), dly: !!x.dly, sch: !!x.sch, app: !!x.app }; })
       .filter(function (x) { return x.secs != null; })
       .sort(function (a, b) { return a.secs - b.secs; });
   }
@@ -556,10 +616,11 @@
   function metraRT() {
     return rtGet('metra', '/metra', function (j) {
       var by = {};
-      (j.trips || []).forEach(function (t) {
-        (t.stops || []).forEach(function (u) {
+      arr(j && j.trips).forEach(function (t) {
+        arr(t && t.stops).forEach(function (u) {
+          if (!Array.isArray(u)) return;
           var time = u[3] != null ? u[3] : u[1], delay = u[3] != null ? u[4] : u[2];
-          if (time == null) return;
+          if (time == null || !isFinite(time)) return;
           var pred = epochSecs(time);
           (by[u[0]] = by[u[0]] || []).push({ pred: pred, sched: delay != null ? pred - delay : null });
         });
@@ -582,7 +643,8 @@
   function fmtWait(s) { var m = Math.round(s / 60); return m <= 0 ? 'due' : m + ' min'; }
 
   // One line of live info for boarding `route` at stop si at scheduled `dep`.
-  function liveLine(route, si, dep) {
+  function liveLine(route, si, dep) { return soft(function () { return liveLineRaw(route, si, dep); }); }
+  function liveLineRaw(route, si, dep) {
     if (!liveOn()) return '';
     var now = chicagoNow().t;
     if (route.agency === 'metra') {
@@ -722,9 +784,7 @@
       '<span><span class="tr-opt-arr">' + fmtTime(r.T + r.walk) + '</span> <span class="tr-opt-dur">' + fmtMin(r.walk) + '</span></span></div>' +
       '<div class="tr-opt-body">Walk the whole way (about ' + (meters(state.from.lat, state.from.lon, state.to.lat, state.to.lon) * DETOUR / 1609).toFixed(1) + ' mi).</div></div>';
     if (state.live.err) html += '<p class="tr-warn">Live UGo tracker unavailable, so shuttle times are schedule-only.</p>';
-    var rtErr = Object.keys(rtUsed).map(function (k) { return rt[k].err; }).filter(Boolean)[0];
-    if (liveOn() && rtErr) html += '<p class="tr-warn">Live CTA/Metra arrivals unavailable (' + esc(rtErr) + ').</p>';
-    return html;
+    return html + rtNotes();
   }
 
   function renderNear() {
@@ -739,7 +799,7 @@
         '</td><td class="t">' + r.deps.map(function (d) { return fmtTime(d) + ' <span class="tr-muted">(' + fmtIn(d - q.t) + ')</span>'; }).join('<br>') +
         (ln ? '<br>' + ln : '') + '</td></tr>';
     });
-    return html + '</table></div>';
+    return html + '</table>' + rtNotes() + '</div>';
   }
 
   function renderMetra() {
@@ -775,10 +835,11 @@
       if (!inb.length && !outb.length) html += '<tr><td colspan="3" class="tr-muted">No trains in the next few hours.</td></tr>';
       html += '</table>';
     });
-    return html + '<p class="tr-muted">' + (liveOn() ? 'Scheduled times, with live delays where Metra reports them.' : 'Scheduled times.') +
+    return html + rtNotes() + '<p class="tr-muted">' + (liveOn() ? 'Scheduled times, with live delays where Metra reports them.' : 'Scheduled times.') +
       ' See also <a href="https://metra.com/train-tracker">Metra Train Tracker</a>.</p></div>';
   }
-  function delayTag(si, dep) {
+  function delayTag(si, dep) { return soft(function () { return delayTagRaw(si, dep); }); }
+  function delayTagRaw(si, dep) {
     if (!liveOn()) return '';
     var d = metraDelay(si, dep);
     if (d == null) return '';
@@ -1086,11 +1147,12 @@
       var buses = [];
       Object.keys(j.buses || {}).forEach(function (k) {
         (j.buses[k] || []).forEach(function (b) {
-          if (b && b.latitude && !+b.outOfService && String(b.userId) === PASSIO_SYSTEM) buses.push(b);
+          // Skip vehicles without a usable position rather than fail the map.
+          if (b && isFinite(+b.latitude) && isFinite(+b.longitude) && +b.latitude && !+b.outOfService && String(b.userId) === PASSIO_SYSTEM) buses.push(b);
         });
       });
       buses.forEach(function (b) {
-        var raw = b.route || '';
+        var raw = String(b.route || '');
         b.cta = /\(CTA\)/.test(raw);
         b.name = raw.replace(/\(CTA\)/g, '').trim();
         b.ctaRoute = b.cta ? D.routes.find(function (r) { return r.agency === 'cta' && norm(r.long) === norm(b.name); }) : null;
@@ -1109,7 +1171,7 @@
         named[label].count++;
       });
       state.live = { ok: true, buses: buses, byRoute: byRoute, named: named, at: fmtTime(chicagoNow().t), err: null };
-      render();
+      soft(render);
     }).catch(function (e) {
       state.live.err = (e && e.message) || 'network error';
       if (state.tab === 'ugo') render();
@@ -1126,18 +1188,19 @@
       only = {};
       state.results[state.selected].routes.forEach(function (r) { only[r.id] = 1; });
     }
-    (state.live.buses || []).forEach(function (b) {
-      var route = b.ctaRoute || b.ugoRoute;
-      if (only && !(route && only[route.id])) return;
-      var color = b.ctaRoute ? b.ctaRoute.color : (b.color || '#800000');
-      var label = b.ctaRoute ? esc(b.ctaRoute.short) : '&#9650;';
-      var size = b.cta ? 18 : 16;
-      L.marker([+b.latitude, +b.longitude], {
-        icon: L.divIcon({ className: '', html: '<div class="tr-bus-icon" style="background:' + esc(color) + ';width:' + size + 'px;height:' + size + 'px;line-height:' + (size - 4) + 'px">' + label + '</div>', iconSize: [size, size], iconAnchor: [size / 2, size / 2] }),
-        zIndexOffset: b.cta ? 400 : 500
-      }).bindTooltip((b.cta ? 'CTA ' + (b.ctaRoute ? '#' + esc(b.ctaRoute.short) + ' ' : '') : 'UGo ') + esc(b.name) + ' (bus ' + esc(String(b.busName || b.bus || '').replace(/\(CTA\)/g, '').trim()) + ')')
-        .addTo(only ? focusBusLayer : b.cta ? ctaBusLayer : busLayer);
-    });
+    (state.live.buses || []).forEach(function (b) { soft(function () { drawBus(b, only); }); });
+  }
+  function drawBus(b, only) {
+    var route = b.ctaRoute || b.ugoRoute;
+    if (only && !(route && only[route.id])) return;
+    var color = b.ctaRoute ? b.ctaRoute.color : (b.color || '#800000');
+    var label = b.ctaRoute ? esc(b.ctaRoute.short) : '&#9650;';
+    var size = b.cta ? 18 : 16;
+    L.marker([+b.latitude, +b.longitude], {
+      icon: L.divIcon({ className: '', html: '<div class="tr-bus-icon" style="background:' + esc(color) + ';width:' + size + 'px;height:' + size + 'px;line-height:' + (size - 4) + 'px">' + label + '</div>', iconSize: [size, size], iconAnchor: [size / 2, size / 2] }),
+      zIndexOffset: b.cta ? 400 : 500
+    }).bindTooltip((b.cta ? 'CTA ' + (b.ctaRoute ? '#' + esc(b.ctaRoute.short) + ' ' : '') : 'UGo ') + esc(b.name) + ' (bus ' + esc(String(b.busName || b.bus || '').replace(/\(CTA\)/g, '').trim()) + ')')
+      .addTo(only ? focusBusLayer : b.cta ? ctaBusLayer : busLayer);
   }
 
   // ---------------------------------------------------------------- form --

@@ -53,3 +53,19 @@ only while the tab is visible and "Leave: Now" is set. The Worker remembers
 each stop for 40 s, so viewers of the same stop usually share one call. One
 open tab costs about 80 Bus Tracker calls an hour; a key's default cap is
 100,000 a day.
+
+## When something fails
+
+Each feed (CTA bus, CTA train, Metra) fails on its own; the page keeps
+showing schedules, the map and the other feeds.
+
+- A missing key answers `503 {"error": "CTA_BUS_KEY not set", "off": true}`.
+  The page notes that feed is not set up and stops asking for it until the
+  page is reloaded.
+- If CTA or Metra is down, slow (8 s timeout) or sends something unreadable,
+  the Worker serves its last answer if it is under 3 minutes old, and
+  otherwise answers `502 {"error": ...}`. The page keeps a live answer up to
+  3 minutes, then shows that feed as unavailable and retries after 90 s,
+  doubling the wait up to 10 minutes while it keeps failing.
+- Unusable rows in an answer are skipped one by one, and a Metra feed damaged
+  partway through still yields the trips read before the damage.

@@ -13,13 +13,27 @@
  * Secrets (wrangler secret put ...): CTA_BUS_KEY, CTA_TRAIN_KEY, METRA_TOKEN.
  * Vars (wrangler.toml): ALLOWED_ORIGINS, METRA_TRIPUPDATES_URL.
  * See README.md for setup. Free plan: 100,000 requests a day.
+ *
+ * Each feed fails on its own. A missing key answers 503 {error, off: true}
+ * (the page then stops asking for that feed); an upstream failure answers
+ * 502 {error}, unless an answer under STALE_MS old is on hand, which is
+ * served instead. Upstream calls give up after UPSTREAM_TIMEOUT_MS.
  */
 
 // Reuse an upstream answer this long. The page asks every 45 s; a little
 // under that, so one tab's next request gets a fresh answer, while other
 // tabs asking in between share it.
 const TTL_MS = 40000;
+const STALE_MS = 3 * 60000;    // on upstream failure, serve an answer this old
+const UPSTREAM_TIMEOUT_MS = 8000;
 const memo = new Map();        // per-isolate cache: url -> {at, body}
+
+// A feed that is not set up (its key is missing): not worth retrying.
+class Off extends Error {}
+function needKey(env, name) {
+  if (!env[name]) throw new Off(name + ' not set');
+  return env[name];
+}
 
 export default {
   async fetch(request, env) {
@@ -42,7 +56,9 @@ export default {
       if (url.pathname === '/metra') return json(await metra(env), 200, cors);
       return json({ error: 'not found' }, 404, cors);
     } catch (e) {
-      return json({ error: String((e && e.message) || e) }, 502, cors);
+      const error = String((e && e.message) || e);
+      if (e instanceof Off) return json({ error, off: true }, 503, cors);
+      return json({ error }, 502, cors);
     }
   },
 };
@@ -65,37 +81,59 @@ function stopList(url, max) {
   return list;
 }
 
-const fresh = (key) => { const h = memo.get(key); return h && Date.now() - h.at < TTL_MS ? h : null; };
+// The remembered answer for key if under maxAge ms old, else null.
+const fresh = (key, maxAge = TTL_MS) => { const h = memo.get(key); return h && Date.now() - h.at < maxAge ? h : null; };
 function remember(key, body) {
   memo.delete(key);
   memo.set(key, { at: Date.now(), body });
   if (memo.size > 500) memo.delete(memo.keys().next().value);
 }
 async function upstreamGet(upstream, kind) {
-  const r = await fetch(upstream, { headers: { 'User-Agent': 'transit-live-proxy/1.0' } });
-  if (!r.ok) throw new Error('upstream HTTP ' + r.status);
-  return kind === 'bytes' ? new Uint8Array(await r.arrayBuffer()) : r.json();
+  const host = new URL(upstream).hostname;
+  let r;
+  try {
+    r = await fetch(upstream, { headers: { 'User-Agent': 'transit-live-proxy/1.0' }, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+  } catch (e) {
+    throw new Error(host + (e && e.name === 'TimeoutError' ? ' did not answer in time' : ' unreachable'));
+  }
+  if (!r.ok) throw new Error(host + ' answered HTTP ' + r.status);
+  if (kind === 'bytes') return new Uint8Array(await r.arrayBuffer());
+  try { return await r.json(); } catch (e) { throw new Error(host + ' sent an unreadable answer'); }
 }
 
 // Fetch with a short shared cache, so many page views cost one upstream call.
+// If the upstream call fails, an answer up to STALE_MS old is used instead.
 async function cached(upstream, kind) {
   const hit = fresh(upstream);
   if (hit) return hit.body;
-  const body = await upstreamGet(upstream, kind);
-  remember(upstream, body);
-  return body;
+  try {
+    const body = await upstreamGet(upstream, kind);
+    remember(upstream, body);
+    return body;
+  } catch (e) {
+    const old = fresh(upstream, STALE_MS);
+    if (old) return old.body;
+    throw e;
+  }
 }
 
 // Bus Tracker v3 answers up to 10 stops in one call. Each stop's answer is
 // remembered on its own, so a request asks CTA only about the stops not
 // asked about in the last TTL_MS, and all of those in a single call.
 async function ctaBus(url, env) {
-  if (!env.CTA_BUS_KEY) throw new Error('CTA_BUS_KEY not set');
+  const key = needKey(env, 'CTA_BUS_KEY');
   const stops = stopList(url, 10);
   const stale = stops.filter((s) => !fresh('bus:' + s));
   if (stale.length) {
-    const j = await upstreamGet('https://www.ctabustracker.com/bustime/api/v3/getpredictions?format=json&key=' +
-      encodeURIComponent(env.CTA_BUS_KEY) + '&stpid=' + stale.join(','));
+    let j;
+    try {
+      j = await upstreamGet('https://www.ctabustracker.com/bustime/api/v3/getpredictions?format=json&key=' +
+        encodeURIComponent(key) + '&stpid=' + stale.join(','));
+    } catch (e) {
+      // CTA unreachable: fall back to recent answers if every stop has one.
+      if (stale.every((s) => fresh('bus:' + s, STALE_MS))) return busAnswer(stops, STALE_MS);
+      throw e;
+    }
     const res = j['bustime-response'] || {};
     // An error naming a stop ("No arrival times", "No service scheduled",
     // "Invalid parameter provided") just means no buses there. One that names
@@ -112,14 +150,17 @@ async function ctaBus(url, env) {
     });
     stale.forEach((s) => remember('bus:' + s, by[s]));
   }
-  return { at: Date.now(), prd: stops.flatMap((s) => (fresh('bus:' + s) || { body: [] }).body) };
+  return busAnswer(stops, TTL_MS);
+}
+function busAnswer(stops, maxAge) {
+  return { at: Date.now(), prd: stops.flatMap((s) => (fresh('bus:' + s, maxAge) || { body: [] }).body) };
 }
 
 async function ctaTrain(url, env) {
-  if (!env.CTA_TRAIN_KEY) throw new Error('CTA_TRAIN_KEY not set');
+  const key = needKey(env, 'CTA_TRAIN_KEY');
   const stop = stopParam(url);
   const j = await cached('https://lapi.transitchicago.com/api/1.0/ttarrivals.aspx?outputType=JSON&key=' +
-    encodeURIComponent(env.CTA_TRAIN_KEY) + '&stpid=' + stop);
+    encodeURIComponent(key) + '&stpid=' + stop);
   const tt = j.ctatt || {};
   // errCd 0 is OK; others: 101 bad key, 102 daily limit, 108 bad stop, ...
   if (tt.errCd != null && String(tt.errCd) !== '0') throw new Error('CTA Train Tracker: ' + (tt.errNm || 'error ' + tt.errCd));
@@ -137,10 +178,11 @@ async function ctaTrain(url, env) {
 }
 
 async function metra(env) {
-  if (!env.METRA_TOKEN) throw new Error('METRA_TOKEN not set');
+  const token = needKey(env, 'METRA_TOKEN');
   const base = env.METRA_TRIPUPDATES_URL || 'https://gtfspublic.metrarr.com/gtfs/public/tripupdates';
-  const bytes = await cached(base + (base.includes('?') ? '&' : '?') + 'api_token=' + encodeURIComponent(env.METRA_TOKEN), 'bytes');
-  const feed = decodeFeed(bytes);
+  const bytes = await cached(base + (base.includes('?') ? '&' : '?') + 'api_token=' + encodeURIComponent(token), 'bytes');
+  let feed;
+  try { feed = decodeFeed(bytes); } catch (e) { throw new Error('Metra sent an unreadable feed'); }
   // Only Metra Electric serves Hyde Park; keeps the answer small.
   return { at: Date.now(), trips: feed.filter((t) => /^ME/i.test(t.route) || /^ME[_-]/i.test(t.id)) };
 }
@@ -149,22 +191,30 @@ async function metra(env) {
 // Minimal GTFS-realtime protobuf decoder (FeedMessage -> trip updates only).
 // Field numbers from gtfs-realtime.proto.
 
+// Every read is checked against `end`, so a cut-off or corrupt feed throws
+// at once instead of reading past its end.
 function reader(buf, start, end) {
   let pos = start;
+  if (end > buf.length) throw new Error('protobuf field runs past the end');
+  const need = (n) => { if (pos + n > end) throw new Error('protobuf data cut off'); };
   return {
     more: () => pos < end,
     varint() {
       let v = 0n, shift = 0n, b;
-      do { b = buf[pos++]; v |= BigInt(b & 0x7f) << shift; shift += 7n; } while (b & 0x80);
+      do {
+        need(1);
+        if (shift > 63n) throw new Error('protobuf varint too long');
+        b = buf[pos++]; v |= BigInt(b & 0x7f) << shift; shift += 7n;
+      } while (b & 0x80);
       return v;
     },
     tag() { const t = Number(this.varint()); return [t >>> 3, t & 7]; },
-    bytes() { const n = Number(this.varint()); const s = pos; pos += n; return [s, pos]; },
+    bytes() { const n = Number(this.varint()); need(n); const s = pos; pos += n; return [s, pos]; },
     skip(wt) {
       if (wt === 0) this.varint();
-      else if (wt === 1) pos += 8;
+      else if (wt === 1) { need(8); pos += 8; }
       else if (wt === 2) this.bytes();
-      else if (wt === 5) pos += 4;
+      else if (wt === 5) { need(4); pos += 4; }
       else throw new Error('bad protobuf wire type ' + wt);
     },
   };
@@ -173,15 +223,21 @@ const utf8 = new TextDecoder();
 const str = (buf, [s, e]) => utf8.decode(buf.subarray(s, e));
 const int64 = (v) => Number(BigInt.asIntN(64, v));
 
+// Trip updates read before any damage in the feed are kept; a feed with no
+// readable trip update throws.
 function decodeFeed(buf) {
   const out = [];
   const r = reader(buf, 0, buf.length);
-  while (r.more()) {
-    const [f, wt] = r.tag();
-    if (f === 2 && wt === 2) {                     // entity
-      const t = decodeEntity(buf, r.bytes());
-      if (t) out.push(t);
-    } else r.skip(wt);
+  try {
+    while (r.more()) {
+      const [f, wt] = r.tag();
+      if (f === 2 && wt === 2) {                   // entity
+        const t = decodeEntity(buf, r.bytes());
+        if (t) out.push(t);
+      } else r.skip(wt);
+    }
+  } catch (e) {
+    if (!out.length) throw e;
   }
   return out;
 }
