@@ -8,12 +8,26 @@
         <ul class="visible-links">
           <li class="masthead__menu-item masthead__menu-item--lg persist"><a href="{{ base_path }}/">{{ site.title }}</a></li>
           {% for link in site.data.navigation.main %}
-            {% if link.url contains 'http' %}
-              {% assign domain = '' %}
+            {% if link.children %}
+              {% comment %} A dropdown. The toggle is a link, not a <button>: the
+                 greedy-nav script treats every button in the nav as its menu button. {% endcomment %}
+              <li class="masthead__menu-item masthead__menu-item--dropdown">
+                <a href="#" class="nav-dropdown__toggle" role="button" aria-haspopup="true" aria-expanded="false">{{ link.title }}<span class="nav-dropdown__caret" aria-hidden="true">&#9662;</span></a>
+                <ul class="nav-dropdown">
+                  {% for child in link.children %}
+                    {% if child.url contains 'http' %}{% assign domain = '' %}{% else %}{% assign domain = base_path %}{% endif %}
+                    <li><a href="{{ domain }}{{ child.url }}">{{ child.title }}</a></li>
+                  {% endfor %}
+                </ul>
+              </li>
             {% else %}
-              {% assign domain = base_path %}
+              {% if link.url contains 'http' %}
+                {% assign domain = '' %}
+              {% else %}
+                {% assign domain = base_path %}
+              {% endif %}
+              <li class="masthead__menu-item"><a href="{{ domain }}{{ link.url }}">{{ link.title }}</a></li>
             {% endif %}
-            <li class="masthead__menu-item"><a href="{{ domain }}{{ link.url }}">{{ link.title }}</a></li>
           {% endfor %}
           <li id="theme-toggle" class="masthead__menu-item persist tail">
             <a><i id="theme-icon" class="fa-solid fa-sun" aria-hidden="true" title="toggle theme"></i></a>
@@ -24,3 +38,34 @@
     </div>
   </div>
 </div>
+<script>
+  // Header dropdowns: open and close on click or tap (hover also opens them
+  // where there is a mouse, see _navigation.scss); Esc or a click elsewhere
+  // closes them.
+  (function () {
+    function setOpen(li, open) {
+      li.classList.toggle('is-open', open);
+      var t = li.querySelector('.nav-dropdown__toggle');
+      if (t) t.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    document.addEventListener('click', function (e) {
+      var toggle = e.target.closest ? e.target.closest('.nav-dropdown__toggle') : null;
+      Array.prototype.forEach.call(document.querySelectorAll('.masthead__menu-item--dropdown'), function (li) {
+        if (toggle && li.contains(toggle)) {
+          e.preventDefault();
+          setOpen(li, !li.classList.contains('is-open'));
+        } else if (!li.contains(e.target)) {
+          setOpen(li, false);
+        }
+      });
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      Array.prototype.forEach.call(document.querySelectorAll('.masthead__menu-item--dropdown'), function (li) {
+        setOpen(li, false);
+        // A focused toggle or link would keep it open (:focus-within).
+        if (li.contains(document.activeElement)) document.activeElement.blur();
+      });
+    });
+  })();
+</script>

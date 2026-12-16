@@ -29,8 +29,11 @@ main:
   - title: "CV"
     url: /cv/
 
-  - title: "U of C Transit"
-    url: /transit/
+  # A title with "children" is a dropdown; its children are listed under it.
+  - title: "Other"
+    children:
+      - title: "U of C Transit"
+        url: /transit/
     
   # - title: "CV"
   #   url: /cv-json/

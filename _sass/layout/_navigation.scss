@@ -260,6 +260,88 @@
     }
   }
 
+  /* Dropdown in the header ("Other"), see _includes/masthead.html */
+  .masthead__menu-item--dropdown {
+    position: relative;
+  }
+
+  .nav-dropdown__caret {
+    margin-left: 0.3em;
+    font-size: 0.75em;
+  }
+
+  .nav-dropdown {
+    display: none;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    z-index: 200;
+    min-width: 12rem;
+    margin: 0;
+    padding: 5px;
+    list-style: none;
+    background: var(--global-bg-color);
+    border: 1px solid var(--global-border-color);
+    border-radius: $border-radius;
+    box-shadow: 0 0 10px rgba(#000, 0.25);
+  }
+
+  .masthead__menu-item--dropdown.is-open .nav-dropdown {
+    display: block;
+  }
+
+  @media (hover: hover) {
+    .visible-links .masthead__menu-item--dropdown:hover .nav-dropdown,
+    .visible-links .masthead__menu-item--dropdown:focus-within .nav-dropdown {
+      display: block;
+    }
+  }
+
+  /* Undo the header's own list styles inside the dropdown */
+  .visible-links .nav-dropdown li,
+  .visible-links .nav-dropdown li:first-child {
+    display: block;
+    font-weight: normal;
+  }
+
+  .visible-links .nav-dropdown a,
+  .visible-links .nav-dropdown li:first-child a,
+  .visible-links .nav-dropdown li:last-child a {
+    margin: 0;
+    padding: 8px 14px;
+
+    &:before {
+      display: none;
+    }
+
+    &:hover {
+      background: var(--global-border-color);
+    }
+  }
+
+  /* Inside the narrow-screen menu: the children are always listed, indented */
+  .hidden-links .nav-dropdown {
+    display: block;
+    position: static;
+    min-width: 0;
+    padding: 0 0 0 1rem;
+    border: 0;
+    box-shadow: none;
+    background: transparent;
+  }
+
+  .hidden-links .nav-dropdown li {
+    border-bottom: 0;
+  }
+
+  .hidden-links .nav-dropdown__toggle {
+    cursor: default;
+  }
+
+  .hidden-links .nav-dropdown__caret {
+    display: none;
+  }
+
   .hidden-links {
     position: absolute;
     top: 100%;
