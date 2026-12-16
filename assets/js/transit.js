@@ -33,7 +33,7 @@
     { group: 'Hyde Park', id: 'upc', name: 'UPC (University Park Condos, 55th St)', lat: 41.79530, lon: -87.58930 },
     { group: 'Hyde Park', id: 'jones', name: 'Statistics (Jones Lab)', lat: 41.79020, lon: -87.60037 },
     { group: 'Hyde Park', id: 'ratner', name: 'Ratner Athletics Center', lat: 41.79430, lon: -87.60150 },
-    { group: 'Hyde Park', id: 'booth', name: 'Booth (Harper Center)', lat: 41.78912, lon: -87.59563 },
+    { group: 'Hyde Park', id: 'ida', name: 'Ida Noyes Hall', lat: 41.78800, lon: -87.59560 },
     { group: 'Hyde Park', id: 'logan', name: 'Logan Center for the Arts', lat: 41.78540, lon: -87.60380 },
     { group: 'Hyde Park', id: 'dsi', name: 'Data Science Institute (Suzuki Center)', lat: 41.79570, lon: -87.59870 },
     { group: 'Downtown', id: 'loop', name: 'The Loop (Millennium Park)', lat: 41.88260, lon: -87.62260 },
