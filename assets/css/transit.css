@@ -247,3 +247,17 @@ html[data-theme="dark"] .tr-layer input { accent-color: #e08a8a; }
    settings row and the other tabs are for larger screens (PHONE_MQ in
    transit.js must match this width). */
 @media (max-width: 600px) { .tr-layers, .tr-tabs { display: none; } }
+
+/* Phones: the planner alone. No site header, title, description, credits
+   paragraph or site footer; one link home at the bottom. (The map keeps
+   its own credit line, which Esri and OpenStreetMap require.) */
+.tr-home { display: none; }
+@media (max-width: 600px) {
+  .masthead, .page__footer, .transit-page > .page__title, .tr-lede, .tr-foot { display: none; }
+  /* The theme pads the body for the header (its menu script) and the
+     footer, both hidden here, and spaces #main from the header. */
+  body { padding-top: 0 !important; padding-bottom: 0 !important; margin-bottom: 0 !important; }
+  #main.transit-main { margin-top: 0; padding-top: 0.75rem; }
+  .tr-home { display: block; margin: 1.25rem 0 1.5rem; text-align: center; font-size: 0.85rem; }
+  .tr-home a { color: inherit; }
+}

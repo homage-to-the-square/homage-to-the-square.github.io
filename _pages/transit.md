@@ -43,6 +43,8 @@ permalink: /transit/
   </div>
 </div>
 
+<p class="tr-home"><a href="{{ base_path }}/">&larr; Jason Zhou&rsquo;s homepage</a></p>
+
 <div class="tr-foot">
   <p>
     Trips are planned from the published schedules. Live arrivals are added where they are available, but trains and buses can run late, so check
