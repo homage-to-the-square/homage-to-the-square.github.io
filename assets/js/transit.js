@@ -30,15 +30,16 @@
   var LIVE_URL = String(window.TRANSIT_LIVE_URL || '').replace(/\/+$/, '');
   var STORE = 'uoc-transit-v1';
 
+  // short: the name used on phones, where the lists are narrow.
   var PLACES = [
-    { group: 'Hyde Park', id: 'upc', name: 'UPC (University Park Condos, 55th St)', lat: 41.79530, lon: -87.58930 },
-    { group: 'Hyde Park', id: 'jones', name: 'Statistics (Jones Lab)', lat: 41.79020, lon: -87.60037 },
-    { group: 'Hyde Park', id: 'ratner', name: 'Ratner Athletics Center', lat: 41.79430, lon: -87.60150 },
+    { group: 'Hyde Park', id: 'upc', short: 'UPC', name: 'UPC (University Park Condos, 55th St)', lat: 41.79530, lon: -87.58930 },
+    { group: 'Hyde Park', id: 'jones', short: 'Jones Lab', name: 'Statistics (Jones Lab)', lat: 41.79020, lon: -87.60037 },
+    { group: 'Hyde Park', id: 'ratner', short: 'Ratner', name: 'Ratner Athletics Center', lat: 41.79430, lon: -87.60150 },
     { group: 'Hyde Park', id: 'ida', name: 'Ida Noyes Hall', lat: 41.78800, lon: -87.59560 },
-    { group: 'Hyde Park', id: 'logan', name: 'Logan Center for the Arts', lat: 41.78540, lon: -87.60380 },
-    { group: 'Hyde Park', id: 'dsi', name: 'Data Science Institute (Suzuki Center)', lat: 41.79570, lon: -87.59870 },
-    { group: 'Downtown', id: 'loop', name: 'The Loop (Millennium Park)', lat: 41.88260, lon: -87.62260 },
-    { group: 'Downtown', id: 'magmile', name: 'Magnificent Mile (Michigan & Chicago)', lat: 41.89680, lon: -87.62440 },
+    { group: 'Hyde Park', id: 'logan', short: 'Logan', name: 'Logan Center for the Arts', lat: 41.78540, lon: -87.60380 },
+    { group: 'Hyde Park', id: 'dsi', short: 'DSI', name: 'Data Science Institute (Suzuki Center)', lat: 41.79570, lon: -87.59870 },
+    { group: 'Downtown', id: 'loop', short: 'The Loop', name: 'The Loop (Millennium Park)', lat: 41.88260, lon: -87.62260 },
+    { group: 'Downtown', id: 'magmile', short: 'Magnificent Mile', name: 'Magnificent Mile (Michigan & Chicago)', lat: 41.89680, lon: -87.62440 },
     { group: 'Downtown', id: 'union', name: 'Union Station', lat: 41.87860, lon: -87.64030 },
     { group: 'Downtown', id: 'navy', name: 'Navy Pier', lat: 41.89170, lon: -87.60860 }
   ];
@@ -844,7 +845,7 @@
         (ln ? '<div class="tr-step-sub">' + ln + '</div>' : ''), route.color);
     });
     var last = o.legs[o.legs.length - 1];
-    if (o.wd >= 60) step('walk', last.arr, 'Walk ' + fmtMin(o.wd) + ' to ' + '<b>' + esc(state.to.name) + '</b>');
+    if (o.wd >= 60) step('walk', last.arr, 'Walk ' + fmtMin(o.wd) + ' to ' + '<b>' + esc(pointLabel(state.to)) + '</b>');
     step('end', o.arrive, '<b>Arrive</b>');
     return html + '</ol>';
   }
@@ -1386,9 +1387,26 @@
     var html = '<option value="geo">📍 My location</option>';
     ['Hyde Park', 'Downtown'].forEach(function (g) {
       html += '<optgroup label="' + g + '">' + PLACES.filter(function (p) { return p.group === g; })
-        .map(function (p) { return '<option value="' + p.id + '">' + esc(p.name) + '</option>'; }).join('') + '</optgroup>';
+        .map(function (p) { return '<option value="' + p.id + '">' + esc(placeLabel(p)) + '</option>'; }).join('') + '</optgroup>';
     });
     sel.innerHTML = html;
+  }
+  function isPhone() { return !!(window.matchMedia && window.matchMedia(PHONE_MQ).matches); }
+  // A place's name as shown here: its short name on phones.
+  function placeLabel(p) { return isPhone() && p.short ? p.short : p.name; }
+  // The name to show for a chosen start or destination.
+  function pointLabel(pt) {
+    var p = pt && PLACES.find(function (x) { return x.id === pt.id; });
+    return p ? placeLabel(p) : (pt ? pt.name : '');
+  }
+  // After a switch between phone and larger-screen layouts.
+  function relabelPlaces() {
+    ['tr-from', 'tr-to'].forEach(function (id) {
+      Array.prototype.forEach.call($(id).options, function (o) {
+        var p = PLACES.find(function (x) { return x.id === o.value; });
+        if (p) o.textContent = placeLabel(p);
+      });
+    });
   }
 
   function setPoint(k, pt, quiet) {
@@ -1475,6 +1493,8 @@
     // if the screen becomes phone-sized on another tab, go back to it.
     var phone = window.matchMedia ? window.matchMedia(PHONE_MQ) : null;
     var toTrip = function () {
+      relabelPlaces();
+      if (D) render();
       if (!phone || !phone.matches || state.tab === 'trip') return;
       var t = document.querySelector('.tr-tab[data-tab="trip"]');
       if (t) t.click();
