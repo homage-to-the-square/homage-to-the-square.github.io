@@ -39,7 +39,7 @@
     { group: 'Hyde Park', id: 'logan', short: 'Logan', name: 'Logan Center for the Arts', lat: 41.78540, lon: -87.60380 },
     { group: 'Hyde Park', id: 'dsi', short: 'DSI', name: 'Data Science Institute (Suzuki Center)', lat: 41.79570, lon: -87.59870 },
     { group: 'Downtown', id: 'loop', short: 'The Loop', name: 'The Loop (Millennium Park)', lat: 41.88260, lon: -87.62260 },
-    { group: 'Downtown', id: 'magmile', short: 'Magnificent Mile', name: 'Magnificent Mile (Michigan & Chicago)', lat: 41.89680, lon: -87.62440 },
+    { group: 'Downtown', id: 'magmile', short: 'Mag Mile', name: 'Magnificent Mile (Michigan & Chicago)', lat: 41.89680, lon: -87.62440 },
     { group: 'Downtown', id: 'union', name: 'Union Station', lat: 41.87860, lon: -87.64030 },
     { group: 'Downtown', id: 'navy', name: 'Navy Pier', lat: 41.89170, lon: -87.60860 }
   ];
