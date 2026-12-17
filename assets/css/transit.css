@@ -13,7 +13,7 @@
   align-items: start;
 }
 @media (max-width: 900px) {
-  .tr-app { grid-template-columns: 1fr; }
+  .tr-app { grid-template-columns: minmax(0, 1fr); }
   .tr-map-wrap { order: -1; }
 }
 
@@ -33,7 +33,9 @@
 
 .tr-form {
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  /* minmax(0, ...) lets the columns shrink below their content, so a long
+     place name can't push the form wider than a phone screen. */
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   gap: 0.4rem 0.5rem;
   align-items: end;
 }
@@ -244,15 +246,16 @@ html[data-theme="dark"] .tr-layer { background: #333; border-color: #666; color:
 html[data-theme="dark"] .tr-layer:has(input:not(:checked)) { color: #aaa; }
 html[data-theme="dark"] .tr-layer input { accent-color: #e08a8a; }
 /* Phones: keep it simple: the map, the form and "Best options" only. The
-   settings row and the other tabs are for larger screens (PHONE_MQ in
-   transit.js must match this width). */
-@media (max-width: 600px) { .tr-layers, .tr-tabs { display: none; } }
+   settings row and the other tabs are for larger screens. "Phone" means
+   narrow (upright) or a touch screen under 500px tall (on its side); PHONE_MQ
+   in transit.js must match. */
+@media (max-width: 600px), (max-height: 500px) and (pointer: coarse) { .tr-layers, .tr-tabs { display: none; } }
 
 /* Phones: the planner alone. No site header, title, description, credits
    paragraph or site footer; one link home at the bottom. (The map keeps
    its own credit line, which Esri and OpenStreetMap require.) */
 .tr-home { display: none; }
-@media (max-width: 600px) {
+@media (max-width: 600px), (max-height: 500px) and (pointer: coarse) {
   .masthead, .page__footer, .transit-page > .page__title, .tr-lede, .tr-foot { display: none; }
   /* The theme pads the body for the header (its menu script) and the
      footer, both hidden here, and spaces #main from the header. */
@@ -260,4 +263,7 @@ html[data-theme="dark"] .tr-layer input { accent-color: #e08a8a; }
   #main.transit-main { margin-top: 0; padding-top: 0.75rem; }
   .tr-home { display: block; margin: 1.25rem 0 1.5rem; text-align: center; font-size: 0.85rem; }
   .tr-home a { color: inherit; }
+  /* iPhone Safari zooms in when a field with text under 16px is tapped, and
+     stays zoomed: 16px keeps the page at the width of the screen. */
+  .tr-form select, .tr-form input { font-size: 16px; }
 }

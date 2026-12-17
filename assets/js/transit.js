@@ -19,7 +19,8 @@
   var MAX_XFER_OPTS = 4;       // transfer trips to list
   var XFER_WORTH_S = 5 * 60;   // a transfer must save this much to be listed
   var MAX_WALK_ONLY_S = 30 * 60; // offer "walk the whole way" only up to this
-  var PHONE_MQ = '(max-width: 600px)'; // matches the phone rule in transit.css
+  // Phones, upright or on their side; matches the phone rules in transit.css.
+  var PHONE_MQ = '(max-width: 600px), (max-height: 500px) and (pointer: coarse)';
   var PASSIO = 'https://passiogo.com/mapGetData.php';
   var PASSIO_SYSTEM = '1068';  // University of Chicago
   var LIVE_POLL_MS = 45000;    // CTA and Metra update about every 30 s
@@ -1007,7 +1008,9 @@
     // the +/- keys. The full credits are at the bottom of the page; Esri and
     // OpenStreetMap ask for theirs to stay visible on the map, so a one-line
     // version stays in its corner.
-    map = L.map('tr-map', { zoomControl: false, attributionControl: false, preferCanvas: true }).setView([41.835, -87.605], 12);
+    // zoomSnap 0.25: fitting a trip can use in-between zoom levels, so it fills
+    // the map instead of leaving it half empty at the next whole level.
+    map = L.map('tr-map', { zoomControl: false, attributionControl: false, preferCanvas: true, zoomSnap: 0.25, zoomDelta: 0.5 }).setView([41.835, -87.605], 12);
     L.control.attribution({ prefix: false, position: 'bottomright' }).addTo(map);
     // A muted basemap that follows the site's light/dark theme.
     var tileOpts = { maxZoom: 19, maxNativeZoom: 16 };
@@ -1293,10 +1296,14 @@
     drawBuses();
   }
 
+  // Fit the map to the start, the destination and the trip drawn between
+  // them, with a small margin, so the trip fills the map.
   function fitPins() {
-    if (state.from && state.to) {
-      map.fitBounds(L.latLngBounds([[state.from.lat, state.from.lon], [state.to.lat, state.to.lon]]).pad(0.25));
-    }
+    if (!state.from || !state.to) return;
+    var b = L.latLngBounds([[state.from.lat, state.from.lon], [state.to.lat, state.to.lon]]);
+    if (highlight) highlight.eachLayer(function (l) { b.extend(l.getBounds ? l.getBounds() : l.getLatLng()); });
+    var pad = map.getSize().x < 600 ? 28 : 48;
+    map.fitBounds(b, { padding: [pad, pad] });
   }
 
   // ---------------------------------------------------------------- live --
@@ -1492,8 +1499,8 @@
         var usable = function (pt) { return pt && isFinite(pt.lat) && isFinite(pt.lon) && (pt.id === 'map' || byId(pt.id)); };
         setPoint('from', usable(saved.from) ? saved.from : byId('jones'), true);
         setPoint('to', usable(saved.to) ? saved.to : byId('loop'), true);
-        fitPins();
         render();
+        fitPins();     // after render(), so the drawn trip is part of the fit
         pollLive();
         // One timer: refresh live vehicles and recompute times every 45 s.
         setInterval(function () {
