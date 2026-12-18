@@ -1,0 +1,228 @@
+---
+layout: null
+permalink: /transit/passio-test/
+sitemap: false
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Passio ETA test</title>
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#fff, #141414); --ink: light-dark(#1b1b1b, #eee); --muted: light-dark(#666, #aaa);
+          --line: light-dark(#ddd, #3a3a3a); --card: light-dark(#f7f7f7, #1f1f1f); --ok: light-dark(#1d6b2c, #8fe0a0); --bad: light-dark(#a12a1b, #ff9e91); --accent: #800000; }
+  * { box-sizing: border-box; min-width: 0; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 -apple-system, "Segoe UI", Inter, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 24px; margin: 4px 0 6px; }
+  h2 { font-size: 18px; margin: 22px 0 8px; border-top: 2px solid var(--ink); padding-top: 10px; }
+  p { margin: 6px 0; } .muted { color: var(--muted); font-size: 14px; }
+  label { display: block; font-weight: 600; font-size: 14px; margin: 10px 0 4px; }
+  select, input, textarea, button { font: inherit; font-size: 16px; }
+  select, input, textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  textarea { min-height: 70px; font-family: ui-monospace, Menlo, monospace; font-size: 14px; }
+  button { padding: 10px 16px; border-radius: 999px; border: 1px solid var(--accent); background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; min-height: 44px; }
+  button.ghost { background: transparent; color: var(--ink); border-color: var(--line); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+  .res { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 10px 0; }
+  .res b { font-size: 15px; } .tag { display: inline-block; font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 999px; margin-left: 6px; }
+  .tag.ok { background: light-dark(#e3f5e6, #1e4a29); color: var(--ok); } .tag.bad { background: light-dark(#fdecea, #5c2520); color: var(--bad); }
+  .tag.eta { background: #800000; color: #fff; }
+  code, pre { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
+  pre { white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow: auto; margin: 6px 0 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+  .req { color: var(--muted); font-size: 13px; word-break: break-all; }
+  #status { font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Passio GO arrival-time (ETA) test</h1>
+  <p class="muted">A test page for the U of C Transit planner. It asks Passio GO (UChicago, system 1068) for its stops and buses, then tries several guesses at how the Passio GO app asks for arrival times. Nothing here is saved. When it's done, tap <b>Copy results</b> and paste them back to Claude.</p>
+  <p id="status" class="muted">Loading stops, routes and buses…</p>
+
+  <h2>1. Pick a stop</h2>
+  <label for="stop">Stop (pick one a shuttle is running to right now)</label>
+  <select id="stop" disabled><option>Loading…</option></select>
+  <p class="muted" id="stopinfo"></p>
+  <div class="row"><button id="run" disabled>Try the ETA guesses</button><button id="copy" class="ghost" disabled>Copy results</button></div>
+  <p class="muted" id="copied"></p>
+
+  <h2>2. Results</h2>
+  <div id="out"><p class="muted" id="empty">Nothing tried yet.</p></div>
+
+  <h2>3. Try your own request</h2>
+  <p class="muted">Use <code>{stop}</code>, <code>{route}</code> and <code>{system}</code> as placeholders. POST bodies are JSON, sent the way the planner already talks to Passio.</p>
+  <label for="cmethod">Method</label>
+  <select id="cmethod"><option>GET</option><option>POST</option></select>
+  <label for="cpath">Path and query</label>
+  <input id="cpath" value="/mapGetData.php?eta=3&amp;deviceId=0&amp;stopIds={stop}&amp;userId={system}">
+  <label for="cbody">POST body (JSON)</label>
+  <textarea id="cbody">{"s0": "{system}", "sA": 1, "stopIds": "{stop}"}</textarea>
+  <div class="row"><button id="custom" class="ghost">Send it</button></div>
+
+  <h2>Background</h2>
+  <div id="bg"><p class="muted">Loading…</p></div>
+</main>
+<script>
+{
+  const BASE = 'https://passiogo.com', SYSTEM = '1068';
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const log = [];          // everything tried, for "Copy results"
+  let stops = {}, routeNames = {}, stopRoutes = {}, buses = [];
+
+  // The same request style the planner uses for getBuses: a form-encoded
+  // "json" field (no CORS preflight). GET sends no body.
+  async function call(method, path, body) {
+    const url = BASE + path, t0 = performance.now();
+    const opt = { method };
+    if (method === 'POST') {
+      opt.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+      opt.body = 'json=' + encodeURIComponent(JSON.stringify(body || {}));
+    }
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 15000);
+    opt.signal = ctl.signal;
+    try {
+      const r = await fetch(url, opt);
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch (e) { /* not JSON */ }
+      return { url, method, body, status: r.status, ok: r.ok, ms: Math.round(performance.now() - t0), text, json };
+    } catch (e) {
+      return { url, method, body, status: 0, ok: false, ms: Math.round(performance.now() - t0), text: '', json: null,
+        error: e.name === 'AbortError' ? 'no answer in 15 s' : 'blocked or unreachable (' + e.message + ')' };
+    } finally { clearTimeout(timer); }
+  }
+
+  // Does a response look like arrival times? Any key or value mentioning eta,
+  // arrival, minutes or seconds-away, outside an error message.
+  function looksLikeEta(res) {
+    if (!res.json) return false;
+    const s = JSON.stringify(res.json);
+    if (/^\{"error"/.test(s) && s.length < 200) return false;
+    return /"(etas?|ETAs?|eta\w*|arriv\w*|minutes?\w*|secondsSpent|predict\w*)"\s*:/i.test(s);
+  }
+
+  function show(label, res, note) {
+    const tags = (res.error ? '<span class="tag bad">' + esc(res.error) + '</span>'
+      : '<span class="tag ' + (res.ok ? 'ok' : 'bad') + '">HTTP ' + res.status + '</span>') +
+      (looksLikeEta(res) ? '<span class="tag eta">looks like ETA data</span>' : '');
+    const preview = res.json ? JSON.stringify(res.json, null, 1) : res.text;
+    const html = '<div class="res"><b>' + esc(label) + '</b>' + tags +
+      '<div class="req">' + esc(res.method + ' ' + res.url) + (res.method === 'POST' ? '<br>body json=' + esc(JSON.stringify(res.body)) : '') + ' · ' + res.ms + ' ms</div>' +
+      (note ? '<p class="muted">' + esc(note) + '</p>' : '') +
+      '<pre>' + esc(preview ? preview.slice(0, 3000) + (preview.length > 3000 ? '\n… (' + preview.length + ' characters in all)' : '') : '(empty)') + '</pre></div>';
+    if ($('empty')) $('empty').remove();
+    $('out').insertAdjacentHTML('beforeend', html);
+    log.push({ label, method: res.method, url: res.url, body: res.body, status: res.status, error: res.error || null, looksLikeEta: looksLikeEta(res),
+      response: (preview || '').slice(0, 2500) });
+    $('copy').disabled = false;
+  }
+
+  function fill(t, stop, route) {
+    return t.replace(/\{stop\}/g, stop).replace(/\{route\}/g, route || '').replace(/\{system\}/g, SYSTEM);
+  }
+
+  // Guesses at the Passio GO app's ETA request. None is documented; the
+  // community "passiogo" package marks live timings "Not Yet Supported".
+  const GUESSES = [
+    ['GET', '/mapGetData.php?eta=3&deviceId=0&stopIds={stop}'],
+    ['GET', '/mapGetData.php?eta=3&deviceId=0&stopIds={stop}&userId={system}'],
+    ['GET', '/mapGetData.php?eta=3&stopIds={stop}&routeId={route}&userId={system}'],
+    ['POST', '/mapGetData.php?eta=3&deviceId=0&stopIds={stop}', { s0: '{system}', sA: 1 }],
+    ['POST', '/mapGetData.php?getEtas=2', { s0: '{system}', sA: 1, stopIds: ['{stop}'] }],
+    ['POST', '/mapGetData.php?getStopEtas=2', { s0: '{system}', stopId: '{stop}' }],
+    ['GET', '/mapGetData.php?eta=2&stopIds={stop}&userId={system}'],
+  ];
+  function fillBody(b, stop, route) { return b == null ? null : JSON.parse(fill(JSON.stringify(b), stop, route)); }
+
+  async function load() {
+    const [st, ro, bu] = await Promise.all([
+      call('POST', '/mapGetData.php?getStops=2', { s0: SYSTEM, sA: 1 }),
+      call('POST', '/mapGetData.php?getRoutes=1', { systemSelected0: SYSTEM, amount: 1 }),
+      call('POST', '/mapGetData.php?getBuses=2', { s0: SYSTEM, sA: 1 }),
+    ]);
+    const bg = [];
+    // routes: id -> name
+    let rlist = ro.json && (ro.json.all || ro.json);
+    if (Array.isArray(rlist)) rlist.forEach((r) => { if (r && r.myid != null) routeNames[r.myid] = r.name || r.nameOrig || r.shortName; if (r && r.id != null && !routeNames[r.id]) routeNames[r.id] = r.name; });
+    bg.push(['getRoutes', ro, Object.keys(routeNames).length + ' routes']);
+    // stops, and which routes serve each (routes: {routeId: [name, color, [x, stopId], ...]})
+    if (st.json && st.json.stops) {
+      stops = st.json.stops;
+      Object.entries(st.json.routes || {}).forEach(([rid, r]) => {
+        (Array.isArray(r) ? r.slice(2) : []).forEach((x) => { if (Array.isArray(x)) (stopRoutes[x[1]] = stopRoutes[x[1]] || new Set()).add(rid); });
+      });
+    }
+    bg.push(['getStops', st, Object.keys(stops).length + ' stops']);
+    // running buses
+    if (bu.json && bu.json.buses) Object.entries(bu.json.buses).forEach(([k, v]) => { if (k !== '-1' && Array.isArray(v) && v[0]) buses.push(v[0]); });
+    bg.push(['getBuses', bu, buses.length + ' buses running: ' + buses.map((b) => (b.route || routeNames[b.routeId] || '?') + ' (bus ' + b.busName + ', routeId ' + b.routeId + ')').join('; ')]);
+    $('bg').innerHTML = bg.map(([name, res, summary]) => '<div class="res"><b>' + esc(name) + '</b>' +
+      (res.error ? '<span class="tag bad">' + esc(res.error) + '</span>' : '<span class="tag ' + (res.ok ? 'ok' : 'bad') + '">HTTP ' + res.status + '</span>') +
+      '<p class="muted">' + esc(summary) + '</p><pre>' + esc((res.json ? JSON.stringify(res.json, null, 1) : res.text).slice(0, 1500)) + '</pre></div>').join('');
+    bg.forEach(([name, res, summary]) => log.push({ label: 'background: ' + name, method: res.method, url: res.url, body: res.body, status: res.status, error: res.error || null, summary,
+      response: (res.json ? JSON.stringify(res.json) : res.text).slice(0, 1500) }));
+
+    const list = Object.values(stops).map((s) => ({ id: String(s.id), name: s.name, routes: [...(stopRoutes[s.id] || [])] }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (!list.length) {
+      $('status').textContent = 'Could not load stops from Passio (see Background below).';
+      $('copy').disabled = false;
+      return;
+    }
+    const running = new Set(buses.map((b) => String(b.routeId)));
+    $('stop').innerHTML = list.map((s) => '<option value="' + esc(s.id) + '">' + esc(s.name) +
+      (s.routes.some((r) => running.has(String(r))) ? ' ● shuttle running' : '') + '</option>').join('');
+    const pick = list.find((s) => s.routes.some((r) => running.has(String(r)))) || list[0];
+    $('stop').value = pick.id;
+    $('stop').disabled = $('run').disabled = false;
+    describe();
+    $('status').textContent = list.length + ' stops, ' + buses.length + ' shuttles running now. Pick a stop marked "● shuttle running", then tap the button.';
+  }
+
+  function current() {
+    const id = $('stop').value, routes = [...(stopRoutes[id] || [])];
+    const running = new Set(buses.map((b) => String(b.routeId)));
+    const route = routes.find((r) => running.has(String(r))) || routes[0] || '';
+    return { id, route, name: (stops[id] || {}).name || id, routes };
+  }
+  function describe() {
+    const c = current();
+    $('stopinfo').textContent = 'Stop id ' + c.id + ' · routes ' + (c.routes.map((r) => (routeNames[r] || '?') + ' (' + r + ')').join(', ') || 'none listed');
+  }
+
+  $('stop').addEventListener('change', describe);
+  $('run').addEventListener('click', async () => {
+    $('run').disabled = true;
+    const c = current();
+    for (const [m, p, b] of GUESSES) {
+      const path = fill(p, c.id, c.route), body = fillBody(b, c.id, c.route);
+      show('Guess: ' + m + ' ' + p.split('?')[1], await call(m, path, body), 'Stop ' + c.name + ' (' + c.id + '), route ' + (routeNames[c.route] || '?') + ' (' + c.route + ')');
+    }
+    $('run').disabled = false;
+  });
+  $('custom').addEventListener('click', async () => {
+    const c = current(), m = $('cmethod').value;
+    let body = null;
+    if (m === 'POST') { try { body = JSON.parse(fill($('cbody').value, c.id, c.route)); } catch (e) { alert('The POST body is not valid JSON.'); return; } }
+    show('Custom: ' + m + ' ' + $('cpath').value, await call(m, fill($('cpath').value, c.id, c.route), body));
+  });
+  $('copy').addEventListener('click', async () => {
+    const c = current();
+    const report = 'Passio ETA test, ' + new Date().toString() + '\nStop: ' + c.name + ' (' + c.id + '), routes ' + c.routes.join(',') +
+      '\n\n' + log.map((x) => '## ' + x.label + '\n' + x.method + ' ' + x.url + (x.body ? '\nbody json=' + JSON.stringify(x.body) : '') +
+        '\n' + (x.error ? 'ERROR ' + x.error : 'HTTP ' + x.status) + (x.looksLikeEta ? '  ** looks like ETA data **' : '') + (x.summary ? '\n' + x.summary : '') +
+        '\n' + x.response).join('\n\n');
+    try { await navigator.clipboard.writeText(report); $('copied').textContent = 'Copied (' + report.length + ' characters). Paste it into the chat.'; }
+    catch (e) {
+      $('copied').innerHTML = 'Couldn\u2019t copy automatically; select the text below and copy it.<pre>' + esc(report) + '</pre>';
+    }
+  });
+
+  load();
+}
+</script>
+</body>
+</html>
