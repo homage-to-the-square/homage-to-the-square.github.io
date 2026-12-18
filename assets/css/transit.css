@@ -272,5 +272,5 @@ html[data-theme="dark"] .tr-layer input { accent-color: #e08a8a; }
      stays zoomed: 16px keeps the page at the width of the screen. */
   .tr-form select, .tr-form input { font-size: 16px; }
   /* Fewer badges: the steps already show the transfer and the live times. */
-  .tr-badge.xfer, .tr-badge.live { display: none; }
+  .tr-badge.xfer, .tr-badge.live, .tr-badge.approx { display: none; }
 }

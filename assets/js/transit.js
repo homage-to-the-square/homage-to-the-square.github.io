@@ -788,7 +788,7 @@
       else if (status === 'off') html += '<span class="tr-badge off">' + who + 'no shuttle tracked now</span>';
     });
     if (g.routes.length > 1) html = '<span class="tr-badge xfer">1 transfer</span>' + html;
-    if (ugo && !g.off) html += '<span class="tr-badge sched" title="The university publishes only rough shuttle timetables">times approximate</span>';
+    if (ugo && !g.off) html += '<span class="tr-badge sched approx" title="The university publishes only rough shuttle timetables">times approximate</span>';
     if (!html) html = '<span class="tr-badge sched">scheduled</span>';
     return html;
   }
