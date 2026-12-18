@@ -38,22 +38,22 @@ sitemap: false
 </head>
 <body>
 <main>
-  <h1>Passio GO arrival-time (ETA) test</h1>
-  <p class="muted">A test page for the U of C Transit planner. It asks Passio GO (UChicago, system 1068) for its stops and buses, then tries several guesses at how the Passio GO app asks for arrival times. Nothing here is saved. When it's done, tap <b>Copy results</b> and paste them back to Claude.</p>
+  <h1>Passio GO arrival-time (ETA) test, round 2</h1>
+  <p class="muted">A test page for the U of C Transit planner. Round 1 found the request that returns arrival times, but tried it on a CTA stop. This round asks for a <b>UGo shuttle</b> stop, and tries asking for two stops at once. Nothing here is saved. When it's done, tap <b>Copy results</b> and paste them back to Claude.</p>
   <p id="status" class="muted">Loading stops, routes and buses…</p>
 
   <h2>1. Pick a stop</h2>
-  <label for="stop">Stop (pick one a shuttle is running to right now)</label>
+  <label for="stop">UGo stop (pick one marked "● shuttle running")</label>
   <select id="stop" disabled><option>Loading…</option></select>
   <p class="muted" id="stopinfo"></p>
-  <div class="row"><button id="run" disabled>Try the ETA guesses</button><button id="copy" class="ghost" disabled>Copy results</button></div>
+  <div class="row"><button id="run" disabled>Get arrival times</button><button id="copy" class="ghost" disabled>Copy results</button></div>
   <p class="muted" id="copied"></p>
 
   <h2>2. Results</h2>
   <div id="out"><p class="muted" id="empty">Nothing tried yet.</p></div>
 
   <h2>3. Try your own request</h2>
-  <p class="muted">Use <code>{stop}</code>, <code>{route}</code> and <code>{system}</code> as placeholders. POST bodies are JSON, sent the way the planner already talks to Passio.</p>
+  <p class="muted">Use <code>{stop}</code> and <code>{system}</code> as placeholders. POST bodies are JSON, sent the way the planner already talks to Passio. (Don't add a <code>routeId</code> parameter: in round 1 it made Passio's server show a database error.)</p>
   <label for="cmethod">Method</label>
   <select id="cmethod"><option>GET</option><option>POST</option></select>
   <label for="cpath">Path and query</label>
@@ -71,7 +71,7 @@ sitemap: false
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const log = [];          // everything tried, for "Copy results"
-  let stops = {}, routeNames = {}, stopRoutes = {}, buses = [];
+  let stops = {}, routeNames = {}, stopRoutes = {}, buses = [], routeStops = {};
 
   // The same request style the planner uses for getBuses: a form-encoded
   // "json" field (no CORS preflight). GET sends no body.
@@ -104,6 +104,16 @@ sitemap: false
     return /"(etas?|ETAs?|eta\w*|arriv\w*|minutes?\w*|secondsSpent|predict\w*)"\s*:/i.test(s);
   }
 
+  // ETAs: { stopId: [{ routeId, busName, eta, etaR, secondsSpent, ... }] }
+  function etaRows(res) {
+    const E = res.json && res.json.ETAs;
+    if (!E || typeof E !== 'object') return [];
+    const rows = [];
+    Object.entries(E).forEach(([sid, list]) => (Array.isArray(list) ? list : []).forEach((x) => rows.push({
+      stop: (stops[sid] || {}).name || (x.theStop && x.theStop.name) || sid, route: routeNames[x.routeId] || (x.theStop && x.theStop.routeName) || x.routeId,
+      bus: x.busName || '', eta: x.eta, etaR: x.etaR, secs: x.secondsSpent })));
+    return rows;
+  }
   function show(label, res, note) {
     const tags = (res.error ? '<span class="tag bad">' + esc(res.error) + '</span>'
       : '<span class="tag ' + (res.ok ? 'ok' : 'bad') + '">HTTP ' + res.status + '</span>') +
@@ -112,10 +122,13 @@ sitemap: false
     const html = '<div class="res"><b>' + esc(label) + '</b>' + tags +
       '<div class="req">' + esc(res.method + ' ' + res.url) + (res.method === 'POST' ? '<br>body json=' + esc(JSON.stringify(res.body)) : '') + ' · ' + res.ms + ' ms</div>' +
       (note ? '<p class="muted">' + esc(note) + '</p>' : '') +
+      (etaRows(res).length ? '<p>' + etaRows(res).map((r) => '<b>' + esc(r.route) + '</b> at ' + esc(r.stop) + ': <b>' + esc(r.eta) + '</b>' +
+        ' <span class="muted">(etaR ' + esc(r.etaR) + ', secondsSpent ' + esc(r.secs) + (r.bus ? ', bus ' + esc(r.bus) : '') + ')</span>').join('<br>') + '</p>' : '') +
       '<pre>' + esc(preview ? preview.slice(0, 3000) + (preview.length > 3000 ? '\n… (' + preview.length + ' characters in all)' : '') : '(empty)') + '</pre></div>';
     if ($('empty')) $('empty').remove();
     $('out').insertAdjacentHTML('beforeend', html);
     log.push({ label, method: res.method, url: res.url, body: res.body, status: res.status, error: res.error || null, looksLikeEta: looksLikeEta(res),
+      summary: etaRows(res).map((r) => r.route + ' at ' + r.stop + ': ' + r.eta + ' (etaR ' + r.etaR + ', secondsSpent ' + r.secs + ', bus ' + r.bus + ')').join('; '),
       response: (preview || '').slice(0, 2500) });
     $('copy').disabled = false;
   }
@@ -124,17 +137,9 @@ sitemap: false
     return t.replace(/\{stop\}/g, stop).replace(/\{route\}/g, route || '').replace(/\{system\}/g, SYSTEM);
   }
 
-  // Guesses at the Passio GO app's ETA request. None is documented; the
-  // community "passiogo" package marks live timings "Not Yet Supported".
-  const GUESSES = [
-    ['GET', '/mapGetData.php?eta=3&deviceId=0&stopIds={stop}'],
-    ['GET', '/mapGetData.php?eta=3&deviceId=0&stopIds={stop}&userId={system}'],
-    ['GET', '/mapGetData.php?eta=3&stopIds={stop}&routeId={route}&userId={system}'],
-    ['POST', '/mapGetData.php?eta=3&deviceId=0&stopIds={stop}', { s0: '{system}', sA: 1 }],
-    ['POST', '/mapGetData.php?getEtas=2', { s0: '{system}', sA: 1, stopIds: ['{stop}'] }],
-    ['POST', '/mapGetData.php?getStopEtas=2', { s0: '{system}', stopId: '{stop}' }],
-    ['GET', '/mapGetData.php?eta=2&stopIds={stop}&userId={system}'],
-  ];
+  // Round 1 found the request that answers with arrival times (without
+  // userId it says "ETA is disabled"). Round 2: a UGo stop, and two at once.
+  const ETA_PATH = '/mapGetData.php?eta=3&deviceId=0&stopIds={stop}&userId={system}';
   function fillBody(b, stop, route) { return b == null ? null : JSON.parse(fill(JSON.stringify(b), stop, route)); }
 
   async function load() {
@@ -150,9 +155,21 @@ sitemap: false
     bg.push(['getRoutes', ro, Object.keys(routeNames).length + ' routes']);
     // stops, and which routes serve each (routes: {routeId: [name, color, [x, stopId], ...]})
     if (st.json && st.json.stops) {
-      stops = st.json.stops;
+      // Keyed "ID<id>"; re-key by the stop's own id.
+      Object.values(st.json.stops).forEach((x) => {
+        if (!x || x.id == null) return;
+        const id = String(x.id);
+        stops[id] = x;
+        if (x.routeId != null) (stopRoutes[id] = stopRoutes[id] || new Set()).add(String(x.routeId));
+      });
+      // routes: { routeId: [name, color, [position, stopId], ...] }, stops in order
       Object.entries(st.json.routes || {}).forEach(([rid, r]) => {
-        (Array.isArray(r) ? r.slice(2) : []).forEach((x) => { if (Array.isArray(x)) (stopRoutes[x[1]] = stopRoutes[x[1]] || new Set()).add(rid); });
+        (Array.isArray(r) ? r.slice(2) : []).forEach((x) => {
+          if (!Array.isArray(x)) return;
+          const id = String(x[1]);
+          (stopRoutes[id] = stopRoutes[id] || new Set()).add(String(rid));
+          (routeStops[rid] = routeStops[rid] || []).push(id);
+        });
       });
     }
     bg.push(['getStops', st, Object.keys(stops).length + ' stops']);
@@ -165,7 +182,9 @@ sitemap: false
     bg.forEach(([name, res, summary]) => log.push({ label: 'background: ' + name, method: res.method, url: res.url, body: res.body, status: res.status, error: res.error || null, summary,
       response: (res.json ? JSON.stringify(res.json) : res.text).slice(0, 1500) }));
 
-    const list = Object.values(stops).map((s) => ({ id: String(s.id), name: s.name, routes: [...(stopRoutes[s.id] || [])] }))
+    // UGo stops only: CTA stops (ids "cta...") are answered by CTA's own tracker.
+    const list = Object.entries(stops).filter(([id, s]) => !/^cta/i.test(id) && !/^cta/i.test(String(s.routeId || '')))
+      .map(([id, s]) => ({ id, name: s.name || id, routes: [...(stopRoutes[id] || [])].filter((r) => !/^cta/i.test(r)) }))
       .sort((a, b) => a.name.localeCompare(b.name));
     if (!list.length) {
       $('status').textContent = 'Could not load stops from Passio (see Background below).';
@@ -179,28 +198,30 @@ sitemap: false
     $('stop').value = pick.id;
     $('stop').disabled = $('run').disabled = false;
     describe();
-    $('status').textContent = list.length + ' stops, ' + buses.length + ' shuttles running now. Pick a stop marked "● shuttle running", then tap the button.';
+    const ugoRunning = buses.filter((b) => !/^cta/i.test(String(b.routeId))).length;
+    $('status').textContent = list.length + ' UGo stops, ' + ugoRunning + ' UGo shuttles running now. Pick a stop marked "● shuttle running", then tap the button.';
   }
 
   function current() {
     const id = $('stop').value, routes = [...(stopRoutes[id] || [])];
     const running = new Set(buses.map((b) => String(b.routeId)));
     const route = routes.find((r) => running.has(String(r))) || routes[0] || '';
-    return { id, route, name: (stops[id] || {}).name || id, routes };
+    const along = (routeStops[route] || []).filter((x) => x !== id && stops[x]);
+    const id2 = along[0] || Object.keys(stops).find((x) => x !== id && !/^cta/i.test(x)) || id;
+    return { id, id2, route, name: (stops[id] || {}).name || id, name2: (stops[id2] || {}).name || id2, routes };
   }
   function describe() {
     const c = current();
-    $('stopinfo').textContent = 'Stop id ' + c.id + ' · routes ' + (c.routes.map((r) => (routeNames[r] || '?') + ' (' + r + ')').join(', ') || 'none listed');
+    $('stopinfo').textContent = 'Stop id ' + c.id + ' · routes ' + (c.routes.map((r) => (routeNames[r] || '?') + ' (' + r + ')').join(', ') || 'none listed') +
+      ' · second stop for the two-at-once test: ' + c.name2 + ' (' + c.id2 + ')';
   }
 
   $('stop').addEventListener('change', describe);
   $('run').addEventListener('click', async () => {
     $('run').disabled = true;
     const c = current();
-    for (const [m, p, b] of GUESSES) {
-      const path = fill(p, c.id, c.route), body = fillBody(b, c.id, c.route);
-      show('Guess: ' + m + ' ' + p.split('?')[1], await call(m, path, body), 'Stop ' + c.name + ' (' + c.id + '), route ' + (routeNames[c.route] || '?') + ' (' + c.route + ')');
-    }
+    show('Arrival times at this stop', await call('GET', fill(ETA_PATH, c.id)), 'Stop ' + c.name + ' (' + c.id + '), route ' + (routeNames[c.route] || '?') + ' (' + c.route + ')');
+    show('Two stops in one request', await call('GET', fill(ETA_PATH, c.id + ',' + c.id2)), 'Stops ' + c.name + ' (' + c.id + ') and ' + c.name2 + ' (' + c.id2 + ')');
     $('run').disabled = false;
   });
   $('custom').addEventListener('click', async () => {
