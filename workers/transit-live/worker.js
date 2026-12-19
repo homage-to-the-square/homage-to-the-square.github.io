@@ -14,6 +14,8 @@
  *   GET /status                         health check of every feed, for the
  *                                       status dashboard; needs the password
  *                                       (Authorization: Bearer STATUS_PASSWORD)
+ *   GET /history?days=N                 requests per UTC hour over the last N
+ *                                       days, for the status chart; same password
  *
  * Secrets (wrangler secret put ...): CTA_BUS_KEY, CTA_TRAIN_KEY, METRA_TOKEN.
  * Vars (wrangler.toml): ALLOWED_ORIGINS, METRA_TRIPUPDATES_URL (default
@@ -141,31 +143,78 @@ function countRequest(env, ctx) {
 }
 
 // Adds this copy's pending counts to the shared table and reads the totals.
+// The table keeps one row per UTC hour and counter (`day` is the counter's own
+// day: Chicago for the CTA keys, UTC for the Worker), so the same rows give
+// today's totals and the usage chart on /status (via /history). It holds
+// HISTORY_DAYS days, about 2,600 rows.
+const HISTORY_DAYS = 35;
+const utcHour = (now = Date.now()) => new Date(now).toISOString().slice(0, 13);   // 2026-12-19T04
 function sync(env) {
   if (usage.syncing) return usage.syncing;
   usage.syncing = (async () => {
     const db = env.USAGE_DB;
     const keys = Object.keys(COUNTERS);
     keys.forEach(roll);
-    if (!usage.tableReady) {
-      await db.prepare('CREATE TABLE IF NOT EXISTS cta_usage (day TEXT NOT NULL, api TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, api))').run();
-      await db.prepare('DELETE FROM cta_usage WHERE day < ?').bind(utcDay(Date.now() - 8 * 86400000)).run();
-      usage.tableReady = true;
-    }
+    if (!usage.tableReady) await setUpTable(db);
+    const hour = utcHour();
     const snap = keys.map((k) => ({ k, day: usage.c[k].day, add: usage.c[k].pending }));
-    const res = await db.batch(snap.map((x) => x.add > 0
-      ? db.prepare('INSERT INTO cta_usage (day, api, n) VALUES (?, ?, ?) ON CONFLICT (day, api) DO UPDATE SET n = n + excluded.n RETURNING n').bind(x.day, x.k, x.add)
-      : db.prepare('SELECT n FROM cta_usage WHERE day = ? AND api = ?').bind(x.day, x.k)));
-    snap.forEach((x, i) => {
+    const stmts = [];
+    for (const x of snap) {
+      if (x.add > 0) stmts.push(db.prepare('INSERT INTO usage_hourly (hour, api, day, n) VALUES (?, ?, ?, ?) ON CONFLICT (hour, api) DO UPDATE SET n = n + excluded.n').bind(hour, x.k, x.day, x.add));
+      stmts.push(db.prepare('SELECT COALESCE(SUM(n), 0) AS n FROM usage_hourly WHERE api = ? AND day = ?').bind(x.k, x.day));
+    }
+    const res = await db.batch(stmts);
+    let i = 0;
+    snap.forEach((x) => {
+      if (x.add > 0) i++;                    // skip the INSERT's result
+      const row = res[i] && res[i].results && res[i].results[0];
+      i++;
       const c = usage.c[x.k];
       if (c.day !== x.day) return;          // the day changed while we waited
-      const row = res[i] && res[i].results && res[i].results[0];
       c.pending -= x.add;
       c.total = row ? Number(row.n) || 0 : c.total + x.add;
     });
     usage.syncedAt = Date.now();
   })().finally(() => { usage.syncing = null; });
   return usage.syncing;
+}
+
+// Once per copy: make the table, drop rows past HISTORY_DAYS, and carry over
+// the counts of the old one-row-per-day table (cta_usage), if it is still
+// there, so today's totals survive the switch. The carry-over and the DROP
+// run in one batch, which D1 runs as a single transaction.
+async function setUpTable(db) {
+  await db.batch([
+    db.prepare('CREATE TABLE IF NOT EXISTS usage_hourly (hour TEXT NOT NULL, api TEXT NOT NULL, day TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (hour, api))'),
+    db.prepare('CREATE INDEX IF NOT EXISTS usage_hourly_day ON usage_hourly (api, day)'),
+    db.prepare('DELETE FROM usage_hourly WHERE hour < ?').bind(utcHour(Date.now() - HISTORY_DAYS * 86400000)),
+  ]);
+  const old = await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cta_usage'").first();
+  if (old) {
+    await db.batch([
+      // Old totals go in the first hour of their day (UTC midnight for the
+      // Worker, 06 UTC, Chicago's midnight in winter, for CTA); INSERT OR IGNORE
+      // so a second copy doing this at the same time can't count them twice.
+      db.prepare("INSERT OR IGNORE INTO usage_hourly (hour, api, day, n) SELECT day || CASE api WHEN 'worker' THEN 'T00' ELSE 'T06' END, api, day, n FROM cta_usage WHERE day >= ?").bind(utcDay(Date.now() - 2 * 86400000)),
+      db.prepare('DROP TABLE IF EXISTS cta_usage'),
+    ]);
+  }
+  usage.tableReady = true;
+}
+
+// /history?days=N: requests per UTC hour for each counter over the last N
+// days (default 7, at most HISTORY_DAYS), for the chart on /status. Needs the
+// status password. A read of at most ~2,600 rows; no upstream requests.
+async function history(request, env, cors) {
+  const noStore = 'no-store';
+  const denied = await checkPassword(request, env, cors);
+  if (denied) return denied;
+  if (!env.USAGE_DB) return json({ error: 'USAGE_DB not bound', off: true }, 503, cors, noStore);
+  await sync(env).catch(() => {});
+  const days = intVar(new URL(request.url).searchParams.get('days'), 7, HISTORY_DAYS);
+  const from = utcHour(Date.now() - days * 86400000);
+  const r = await env.USAGE_DB.prepare('SELECT hour, api, n FROM usage_hourly WHERE hour >= ? ORDER BY hour').bind(from).all();
+  return json({ at: Date.now(), from, now: utcHour(), days, rows: (r.results || []).map((x) => [x.hour, x.api, Number(x.n) || 0]) }, 200, cors, noStore);
 }
 
 async function usageReport(env) {
@@ -198,14 +247,15 @@ export default {
     if (origin && allowed.length && !allowed.includes(origin)) return json({ error: 'origin not allowed' }, 403, cors);
 
     const url = new URL(request.url);
-    // Over WORKER_DAILY_CAP: the feeds pause; /status and /usage still answer.
-    if (overCap && url.pathname !== '/status' && url.pathname !== '/usage') return json({ error: overCap, paused: true }, 503, cors);
+    // Over WORKER_DAILY_CAP: the feeds pause; /status, /history and /usage still answer.
+    if (overCap && !['/status', '/history', '/usage'].includes(url.pathname)) return json({ error: overCap, paused: true }, 503, cors);
     try {
       if (url.pathname === '/cta/bus') return json(await ctaBus(url, env, ctx), 200, cors);
       if (url.pathname === '/cta/train') return json(await ctaTrain(url, env, ctx), 200, cors);
       if (url.pathname === '/metra') return json(await metra(env), 200, cors);
       if (url.pathname === '/usage') return json(await usageReport(env), 200, cors);
       if (url.pathname === '/status') return await status(request, env, ctx, cors);
+      if (url.pathname === '/history') return await history(request, env, cors);
       return json({ error: 'not found' }, 404, cors);
     } catch (e) {
       const error = String((e && e.message) || e);
@@ -237,7 +287,8 @@ function sameSecret(a, b) {               // compare without an early exit
   return diff === 0;
 }
 
-async function status(request, env, ctx, cors) {
+// A response refusing the request, or null when the status password is right.
+async function checkPassword(request, env, cors) {
   const noStore = 'no-store';
   if (!env.STATUS_PASSWORD) return json({ error: 'STATUS_PASSWORD not set', off: true }, 503, cors, noStore);
   const given = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
@@ -245,6 +296,13 @@ async function status(request, env, ctx, cors) {
     await new Promise((r) => setTimeout(r, 500));   // slow down guessing
     return json({ error: 'wrong password' }, 401, cors, noStore);
   }
+  return null;
+}
+
+async function status(request, env, ctx, cors) {
+  const noStore = 'no-store';
+  const denied = await checkPassword(request, env, cors);
+  if (denied) return denied;
   const check = async (fn) => {
     const t0 = Date.now();
     try { const r = await fn(); return { ok: true, ...r, ms: Date.now() - t0 }; }

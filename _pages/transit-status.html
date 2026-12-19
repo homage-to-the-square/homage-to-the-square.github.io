@@ -38,6 +38,33 @@ sitemap: false
   .meter { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; margin: 6px 0 2px; }
   .meter > span { display: block; height: 100%; background: var(--ok); }
   #err { color: var(--bad); font-weight: 600; }
+  /* usage chart */
+  .viz { --s-bus: light-dark(#257de0, #338ced); --s-train: light-dark(#f47230, #e76624); --s-worker: light-dark(#00b894, #00a888); }
+  .wide { grid-column: 1 / -1; }
+  .viz-head { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+  .viz-head h2 { margin: 0; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+  .seg button { min-height: 32px; padding: 4px 12px; border: 0; border-radius: 0; background: transparent; color: var(--ink); font-weight: 500; font-size: 14px; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13.5px; margin: 2px 0 4px; }
+  .legend label { display: inline-flex; gap: 6px; align-items: center; font-weight: 400; font-size: 13.5px; margin: 0; cursor: pointer; }
+  .key { display: inline-block; width: 16px; height: 0; border-top: 2px solid; border-radius: 2px; }
+  .plot { position: relative; touch-action: pan-y; }
+  .plot svg { display: block; width: 100%; overflow: visible; }
+  .plot text { fill: var(--muted); font-size: 11.5px; }
+  .plot .grid line { stroke: var(--line); }
+  .plot .series path { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .plot .hair { stroke: var(--muted); stroke-dasharray: 2 3; }
+  .plot circle { stroke: var(--card); stroke-width: 2; }
+  .tip { position: absolute; top: 0; pointer-events: none; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; font-size: 12.5px; line-height: 1.45; box-shadow: 0 2px 8px rgba(0,0,0,.18); white-space: nowrap; }
+  .tip b { font-weight: 700; }
+  .tip .t { color: var(--muted); margin-bottom: 2px; }
+  details.table { margin-top: 8px; font-size: 13.5px; }
+  details.table summary { cursor: pointer; color: var(--muted); }
+  .tbl { max-height: 260px; overflow: auto; margin-top: 6px; }
+  .tbl table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  .tbl th, .tbl td { text-align: right; padding: 2px 8px; border-bottom: 1px solid var(--line); }
+  .tbl th:first-child, .tbl td:first-child { text-align: left; }
   a { color: inherit; }
 </style>
 </head>
@@ -59,6 +86,17 @@ sitemap: false
     <p class="muted" id="when"></p>
     <div class="bar"><button id="refresh">Refresh</button><button id="forget" class="ghost">Forget password</button></div>
     <div class="grid" id="cards"></div>
+    <div class="grid"><div class="card wide viz" id="usage">
+      <div class="viz-head"><h2>Requests over time</h2>
+        <div class="seg" role="group" aria-label="Time range">
+          <button type="button" data-range="1" aria-pressed="false">24 h</button><button type="button" data-range="7" aria-pressed="true">7 days</button><button type="button" data-range="30" aria-pressed="false">30 days</button>
+        </div></div>
+      <div class="legend" id="legend"></div>
+      <div class="plot" id="plot"><p class="muted">Loading…</p></div>
+      <p class="muted" id="usage-note" style="margin:4px 0 0"></p>
+      <label class="check" style="margin:6px 0 0"><input type="checkbox" id="live"> Update the chart every minute (one Worker request each, no CTA requests)</label>
+      <details class="table"><summary>Show as a table</summary><div class="tbl" id="usage-table"></div></details>
+    </div></div>
   </section>
 </main>
 <script>
@@ -197,10 +235,131 @@ sitemap: false
       '<div class="detail" style="margin-top:6px"><a href="https://github.com/' + REPO + '/actions/workflows/update_transit.yml">Open the workflow on GitHub</a></div>');
   }
 
+  // ---- usage over time: /history, one row per UTC hour and counter ----
+  const SERIES = [
+    { k: 'worker', name: 'Worker requests', color: 'var(--s-worker)' },
+    { k: 'bus', name: 'CTA bus key', color: 'var(--s-bus)' },
+    { k: 'train', name: 'CTA train key', color: 'var(--s-train)' },
+  ];
+  const HOUR = 3600000;
+  const viz = { rows: null, range: 7, hidden: new Set(), error: '', pts: null };
+  async function loadHistory() {
+    if (!WORKER || !password) return;
+    const r = await getJSON(WORKER + '/history?days=31', { headers: { Authorization: 'Bearer ' + password } }, 20000);
+    if (r.ok && r.json && Array.isArray(r.json.rows)) { viz.rows = r.json.rows; viz.error = ''; }
+    else viz.error = r.status === 404 ? 'The deployed Worker has no /history yet: deploy the latest worker.js.'
+      : (r.json && r.json.error) || r.error || 'HTTP ' + r.status;
+    drawUsage();
+  }
+  // Buckets in this browser's time zone: hours for 24 h and 7 days, days for 30.
+  function buckets() {
+    const byHour = viz.range < 30, now = Date.now();
+    const start = (t) => { const d = new Date(t); if (byHour) d.setMinutes(0, 0, 0); else d.setHours(0, 0, 0, 0); return d.getTime(); };
+    const next = (t) => { const d = new Date(t); if (byHour) d.setHours(d.getHours() + 1); else d.setDate(d.getDate() + 1); return d.getTime(); };
+    const back = new Date(now);
+    if (byHour) back.setTime(now - (viz.range * 24 - 1) * HOUR); else back.setDate(back.getDate() - 29);
+    const firstDay = start(back.getTime());
+    const list = [], index = new Map();
+    for (let t = firstDay; t <= now; t = next(t)) { index.set(t, list.length); list.push({ t, v: { worker: 0, bus: 0, train: 0 } }); }
+    for (const [h, api, n] of viz.rows || []) {
+      const b = index.get(start(Date.parse(h + ':00:00Z')));
+      if (b != null && api in list[b].v) list[b].v[api] += n;
+    }
+    return { list, byHour };
+  }
+  function niceMax(m) {
+    if (m <= 4) return { max: 4, step: 1 };
+    const raw = m / 4, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map((x) => x * mag).find((x) => x >= raw);
+    return { max: Math.ceil(m / step) * step, step };
+  }
+  const fmtTime = (t, byHour, long) => new Date(t).toLocaleString([], byHour
+    ? (long ? { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' } : { hour: 'numeric' })
+    : { weekday: long ? 'short' : undefined, month: 'short', day: 'numeric' });
+  function drawUsage() {
+    const plot = $('plot');
+    document.querySelectorAll('#usage .seg button').forEach((b) => b.setAttribute('aria-pressed', String(+b.dataset.range === viz.range)));
+    $('legend').innerHTML = SERIES.map((s) => '<label><input type="checkbox" data-k="' + s.k + '"' + (viz.hidden.has(s.k) ? '' : ' checked') + '>' +
+      '<span class="key" style="border-color:' + s.color + '"></span>' + esc(s.name) + '</label>').join('');
+    if (viz.error) { plot.innerHTML = '<p class="detail">' + esc(viz.error) + '</p>'; $('usage-note').textContent = ''; $('usage-table').innerHTML = ''; return; }
+    if (!viz.rows) { plot.innerHTML = '<p class="muted">Loading…</p>'; return; }
+    const { list, byHour } = buckets();
+    const shown = SERIES.filter((s) => !viz.hidden.has(s.k));
+    const W = Math.max(280, plot.clientWidth || 600), H = 240, m = { l: 44, r: 12, t: 10, b: 26 };
+    const iw = W - m.l - m.r, ih = H - m.t - m.b;
+    const top = Math.max(0, ...list.flatMap((b) => shown.map((s) => b.v[s.k])));
+    const { max, step } = niceMax(top);
+    const x = (i) => m.l + (list.length > 1 ? i * iw / (list.length - 1) : iw / 2);
+    const y = (v) => m.t + ih - v / max * ih;
+    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" height="' + H + '" role="img" aria-label="Requests per ' + (byHour ? 'hour' : 'day') + '"><g class="grid">';
+    for (let v = 0; v <= max + 1e-9; v += step) svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y(v) + '" y2="' + y(v) + '"></line><text x="' + (m.l - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + Math.round(v).toLocaleString() + '</text>';
+    svg += '</g>';
+    // Time labels at least ~80 px apart: every few hours for 24 h, at
+    // midnights for 7 days, every few days for 30 days.
+    const room = Math.max(2, Math.floor(iw / 80));
+    list.forEach((b, i) => {
+      const d = new Date(b.t);
+      let mark, label;
+      if (viz.range === 1) { const every = [2, 3, 4, 6, 8, 12].find((h) => 24 / h <= room) || 12; mark = d.getHours() % every === 0; label = d.toLocaleTimeString([], { hour: 'numeric' }); }
+      else if (byHour) { const every = Math.ceil(viz.range / room); mark = d.getHours() === 0 && Math.round((b.t - list[list.length - 1].t) / 86400000) % every === 0; label = d.toLocaleDateString([], { weekday: 'short', day: 'numeric' }); }
+      else { const every = Math.ceil(list.length / room); mark = (list.length - 1 - i) % every === 0; label = d.toLocaleDateString([], { month: 'short', day: 'numeric' }); }
+      if (mark) svg += '<text x="' + x(i) + '" y="' + (H - 6) + '" text-anchor="middle">' + esc(label) + '</text>';
+    });
+    // The last bucket is still filling up, so its segment is dashed.
+    const pt = (s, i) => x(i).toFixed(1) + ' ' + y(list[i].v[s.k]).toFixed(1), L = list.length - 1;
+    svg += '<g class="series">' + shown.map((s) => '<path stroke="' + s.color + '" d="M' + list.slice(0, L).map((b, i) => pt(s, i)).join('L') + '"></path>' +
+      (L > 0 ? '<path stroke="' + s.color + '" stroke-dasharray="2 4" d="M' + pt(s, L - 1) + 'L' + pt(s, L) + '"></path>' : '')).join('') + '</g>';
+    svg += '<line class="hair" y1="' + m.t + '" y2="' + (m.t + ih) + '" visibility="hidden"></line>' + shown.map((s) => '<circle r="4" fill="' + s.color + '" data-k="' + s.k + '" visibility="hidden"></circle>').join('') + '</svg>';
+    plot.innerHTML = svg + '<div class="tip" hidden></div>';
+    viz.pts = { list, byHour, shown, x, y, m, iw, W };
+    const sum = (k) => list.reduce((n, b) => n + b.v[k], 0);
+    $('usage-note').textContent = 'Requests per ' + (byHour ? 'hour' : 'day') + ', in your time zone; the dashed end is the ' + (byHour ? 'hour' : 'day') + ' so far. Totals for the range: ' +
+      SERIES.map((s) => s.name + ' ' + sum(s.k).toLocaleString()).join(' · ') + '.';
+    $('usage-table').innerHTML = '<table><thead><tr><th>' + (byHour ? 'Hour' : 'Day') + '</th>' + SERIES.map((s) => '<th>' + esc(s.name) + '</th>').join('') + '</tr></thead><tbody>' +
+      list.slice().reverse().map((b) => '<tr><td>' + esc(fmtTime(b.t, byHour, true)) + '</td>' + SERIES.map((s) => '<td>' + b.v[s.k].toLocaleString() + '</td>').join('') + '</tr>').join('') + '</tbody></table>';
+  }
+  function hover(e) {
+    const P = viz.pts, plot = $('plot'), svg = plot.querySelector('svg'), tip = plot.querySelector('.tip');
+    if (!P || !svg) return;
+    const rect = svg.getBoundingClientRect(), px = (e.clientX - rect.left) * P.W / rect.width;
+    const n = P.list.length, i = Math.max(0, Math.min(n - 1, Math.round((px - P.m.l) / (n > 1 ? P.iw / (n - 1) : 1))));
+    const b = P.list[i], hx = P.x(i);
+    const hair = svg.querySelector('.hair');
+    hair.setAttribute('x1', hx); hair.setAttribute('x2', hx); hair.setAttribute('visibility', 'visible');
+    svg.querySelectorAll('circle').forEach((c) => { c.setAttribute('cx', hx); c.setAttribute('cy', P.y(b.v[c.dataset.k])); c.setAttribute('visibility', 'visible'); });
+    tip.textContent = '';
+    const head = document.createElement('div'); head.className = 't';
+    head.textContent = (P.byHour ? fmtTime(b.t, true, true) + ' – ' + new Date(b.t + HOUR).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : fmtTime(b.t, false, true)) + (i === n - 1 ? ' (so far)' : '');
+    tip.appendChild(head);
+    for (const s of P.shown) {
+      const line = document.createElement('div'), k = document.createElement('span'), v = document.createElement('b');
+      k.className = 'key'; k.style.borderColor = s.color; k.style.marginRight = '6px';
+      v.textContent = b.v[s.k].toLocaleString();
+      line.append(k, v, document.createTextNode(' ' + s.name));
+      tip.appendChild(line);
+    }
+    tip.hidden = false;
+    const scale = rect.width / P.W, left = hx * scale, tw = tip.offsetWidth;
+    tip.style.left = (left + 12 + tw > rect.width ? Math.max(0, left - 12 - tw) : left + 12) + 'px';
+    tip.style.top = '8px';
+  }
+  function unhover() {
+    const svg = $('plot').querySelector('svg'), tip = $('plot').querySelector('.tip');
+    if (svg) svg.querySelectorAll('.hair, circle').forEach((el) => el.setAttribute('visibility', 'hidden'));
+    if (tip) tip.hidden = true;
+  }
+  $('plot').addEventListener('pointermove', hover);
+  $('plot').addEventListener('pointerdown', hover);
+  $('plot').addEventListener('pointerleave', unhover);
+  document.querySelectorAll('#usage .seg button').forEach((b) => b.addEventListener('click', () => { viz.range = +b.dataset.range; drawUsage(); }));
+  $('legend').addEventListener('change', (e) => { const k = e.target.dataset.k; if (!k) return; if (e.target.checked) viz.hidden.delete(k); else viz.hidden.add(k); drawUsage(); });
+  if (window.ResizeObserver) { let w0 = 0; new ResizeObserver((en) => { const w = Math.round(en[0].contentRect.width); if (w !== w0) { w0 = w; if (viz.rows) drawUsage(); } }).observe($('plot')); }
+  setInterval(() => { if ($('live').checked && password && !document.hidden && !$('dash').hidden) loadHistory(); }, 60000);
+
   async function run() {
     $('refresh').disabled = true;
     $('summary').innerHTML = '<span class="muted">Checking…</span>';
-    const [w, p, s] = await Promise.all([workerChecks(), passioChecks(), scheduleChecks()]);
+    const [w, p, s] = await Promise.all([workerChecks(), passioChecks(), scheduleChecks(), loadHistory()]);
     if (w.auth !== 'ok') {
       $('dash').hidden = true; $('login').hidden = false; $('refresh').disabled = false;
       $('err').textContent = w.auth === 'wrong' ? 'Wrong password.' : 'The Worker has no status password yet (' + w.why + '). Add the secret STATUS_PASSWORD in Cloudflare.';

@@ -116,6 +116,17 @@ a small D1 database. Set it up once in the Cloudflare dashboard:
 The Worker creates its table itself. Without the binding each copy only
 counts its own requests, which is a much weaker guard.
 
+The table (`usage_hourly`) keeps one row per UTC hour per counter (bus key,
+train key, Worker) for 35 days, about 2,600 rows. The same rows give today's
+totals and the **Requests over time** chart on the status page, which reads
+them from `/history?days=N` (needs `STATUS_PASSWORD`, makes no CTA requests).
+Upgrading from the older one-row-per-day table (`cta_usage`) is automatic:
+the Worker copies today's counts over and drops the old table.
+
+Cost on D1's free plan (5 million rows read and 100,000 rows written a day):
+each sync writes at most one row per counter, as before; opening the chart
+reads at most ~2,600 rows.
+
 Check the count at `/usage`, e.g.
 `https://transit-live.<your-subdomain>.workers.dev/usage`:
 `shared_count: true` means the database is in use.
