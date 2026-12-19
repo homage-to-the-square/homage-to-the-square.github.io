@@ -1,0 +1,229 @@
+---
+layout: null
+permalink: /transit/status/
+sitemap: false
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Transit status</title>
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#fff, #121212); --ink: light-dark(#1b1b1b, #eee); --muted: light-dark(#666, #a8a8a8);
+          --line: light-dark(#e2e2e2, #333); --card: light-dark(#fafafa, #1c1c1c); --ok: #1f8a3d; --warn: #c98a00; --bad: #c0392b; --accent: #800000; }
+  * { box-sizing: border-box; min-width: 0; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 -apple-system, "Segoe UI", Inter, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 18px 16px 40px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  form { margin: 24px 0; max-width: 360px; }
+  label { display: block; font-weight: 600; font-size: 14px; margin: 0 0 6px; }
+  input[type=password] { width: 100%; font-size: 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); }
+  .check { display: flex; gap: 8px; align-items: center; font-weight: 400; margin: 10px 0 14px; }
+  button { font: inherit; font-weight: 600; padding: 10px 18px; min-height: 44px; border-radius: 999px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+  button.ghost { background: transparent; color: var(--ink); border-color: var(--line); }
+  button:disabled { opacity: .6; cursor: default; }
+  .bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 14px 0 6px; }
+  #summary { font-size: 20px; font-weight: 700; margin: 18px 0 4px; display: flex; gap: 10px; align-items: center; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); gap: 12px; margin-top: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .card h2 { font-size: 15px; margin: 0 0 8px; text-transform: none; }
+  .row { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 8px; align-items: start; padding: 5px 0; border-top: 1px solid var(--line); }
+  .row:first-of-type { border-top: 0; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; margin-top: 5px; background: var(--muted); }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+  .name { font-weight: 600; } .detail { color: var(--muted); font-size: 13.5px; word-break: break-word; }
+  .meter { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; margin: 6px 0 2px; }
+  .meter > span { display: block; height: 100%; background: var(--ok); }
+  #err { color: var(--bad); font-weight: 600; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Transit status</h1>
+  <p class="muted">The health of every feed behind <a href="/transit/">U of C Transit</a>. Not linked anywhere; the detailed checks need the password set in the Cloudflare Worker (secret <code>STATUS_PASSWORD</code>).</p>
+
+  <form id="login" autocomplete="on">
+    <label for="pw">Password</label>
+    <input type="password" id="pw" autocomplete="current-password" required>
+    <label class="check"><input type="checkbox" id="remember"> Remember on this device</label>
+    <button id="go">Check status</button>
+    <p id="err" role="alert"></p>
+  </form>
+
+  <section id="dash" hidden>
+    <div id="summary"></div>
+    <p class="muted" id="when"></p>
+    <div class="bar"><button id="refresh">Refresh</button><button id="forget" class="ghost">Forget password</button></div>
+    <div class="grid" id="cards"></div>
+  </section>
+</main>
+<script>
+{
+  const WORKER = String({{ site.transit_live_url | default: "" | jsonify }}).replace(/\/+$/, '');
+  const PASSIO = 'https://passiogo.com/mapGetData.php', SYSTEM = '1068', ETA_STOP = '8579';   // Reynolds Club
+  const REPO = 'homage-to-the-square/homage-to-the-square.github.io';
+  const KEY = 'uoc-transit-status-pw';
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  let password = null;
+
+  function ago(secs) {
+    if (secs == null || !isFinite(secs)) return 'unknown';
+    secs = Math.max(0, Math.round(secs));
+    if (secs < 90) return secs + ' s ago';
+    if (secs < 5400) return Math.round(secs / 60) + ' min ago';
+    if (secs < 172800) return Math.round(secs / 3600) + ' h ago';
+    return Math.round(secs / 86400) + ' days ago';
+  }
+  async function getJSON(url, opt, ms) {
+    const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms || 15000);
+    try {
+      const r = await fetch(url, { ...(opt || {}), signal: ctl.signal, cache: 'no-store' });
+      const text = await r.text();
+      let j = null; try { j = JSON.parse(text); } catch (e) { /* not JSON */ }
+      return { status: r.status, ok: r.ok, json: j, text };
+    } catch (e) {
+      return { status: 0, ok: false, error: e.name === 'AbortError' ? 'no answer in time' : 'could not reach it' };
+    } finally { clearTimeout(t); }
+  }
+  // A row: level is ok | warn | bad.
+  const row = (level, name, detail) => ({ level, name, detail });
+  function card(title, rows, extra) {
+    return '<div class="card"><h2>' + esc(title) + '</h2>' + rows.map((r) =>
+      '<div class="row"><span class="dot ' + r.level + '" aria-label="' + r.level + '"></span><div><div class="name">' + esc(r.name) + '</div>' +
+      (r.detail ? '<div class="detail">' + esc(r.detail) + '</div>' : '') + '</div></div>').join('') + (extra || '') + '</div>';
+  }
+
+  // ---- the Worker: CTA, Metra, budget, settings (password-protected) ----
+  async function workerChecks() {
+    if (!WORKER) return { auth: 'ok', cards: [card('Live feeds (Cloudflare Worker)', [row('bad', 'No Worker address', 'transit_live_url is empty in _config.yml')])], rows: [] };
+    const r = await getJSON(WORKER + '/status', { headers: { Authorization: 'Bearer ' + password } }, 25000);
+    if (r.status === 401) return { auth: 'wrong' };
+    if (!r.ok || !r.json || !r.json.checks) {
+      const why = r.error || (r.json && r.json.error) || ('HTTP ' + r.status);
+      if (r.json && r.json.off) return { auth: 'off', why };
+      return { auth: 'ok', cards: [card('Live feeds (Cloudflare Worker)', [row('bad', 'Worker status check failed', why)])] };
+    }
+    const j = r.json, c = j.checks, b = j.budget || {}, s = j.settings || {};
+    const feed = (x, name) => x.ok ? row(x.stale ? 'warn' : 'ok', name, x.detail + (x.feed_age_s != null ? ' · feed built ' + ago(x.feed_age_s) : '') + (x.stale ? ' (older than 15 min: ignored by the page)' : '') + ' · ' + x.ms + ' ms')
+      : row(x.off ? 'warn' : 'bad', name, (x.off ? 'Not set up: ' : x.paused ? 'Paused: ' : 'Failing: ') + x.error);
+    const feeds = card('Live feeds (through the Cloudflare Worker)', [feed(c.cta_bus, 'CTA Bus Tracker'), feed(c.cta_train, 'CTA Train Tracker'), feed(c.metra, 'Metra live trains')]);
+    const meter = (api, label) => {
+      const u = (b[api] && b[api].used) || 0, pct = Math.min(100, 100 * u / (b.stop_at || 90000));
+      return '<div class="detail">' + esc(label) + ': ' + u.toLocaleString() + ' of ' + (b.stop_at || 90000).toLocaleString() + (b[api] && b[api].paused ? ' (paused until midnight)' : '') + '</div>' +
+        '<div class="meter"><span style="width:' + pct.toFixed(1) + '%;background:' + (pct >= 100 ? 'var(--bad)' : pct > 70 ? 'var(--warn)' : 'var(--ok)') + '"></span></div>';
+    };
+    const paused = ['bus', 'train'].some((a) => b[a] && b[a].paused);
+    const budget = card('CTA requests today (' + (b.day || '?') + ', Chicago)', [
+      row(paused ? 'bad' : 'ok', paused ? 'A key reached 90% and is paused' : 'Under the 90% safety stop', 'CTA allows ' + (b.limit || 100000).toLocaleString() + ' requests a day per key'),
+      row(b.shared_count ? 'ok' : 'warn', b.shared_count ? 'Shared count (D1 database connected)' : 'D1 database not connected', b.shared_count ? 'All Worker copies add up one count' : 'Each Worker copy counts only itself, so the 90% stop is weak. Bind a D1 database as USAGE_DB.'),
+    ], meter('bus', 'Bus key') + meter('train', 'Train key'));
+    const yes = (v) => v ? 'set' : 'missing';
+    const settings = card('Worker settings', [
+      row(s.CTA_BUS_KEY ? 'ok' : 'bad', 'CTA_BUS_KEY ' + yes(s.CTA_BUS_KEY)),
+      row(s.CTA_TRAIN_KEY ? 'ok' : 'bad', 'CTA_TRAIN_KEY ' + yes(s.CTA_TRAIN_KEY)),
+      row(s.METRA_TOKEN ? 'ok' : 'warn', 'METRA_TOKEN ' + yes(s.METRA_TOKEN)),
+      row(/homage-to-the-square\.github\.io/.test(s.ALLOWED_ORIGINS || '') ? 'ok' : 'bad', 'ALLOWED_ORIGINS', s.ALLOWED_ORIGINS || '(empty: any site may use the Worker)'),
+      row('ok', 'Metra feed address', s.METRA_TRIPUPDATES_URL),
+    ]);
+    return { auth: 'ok', cards: [feeds, budget, settings], checkedAt: j.at };
+  }
+
+  // ---- Passio, from this browser, as the transit page does ----
+  async function passioChecks() {
+    const form = (o) => ({ method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'json=' + encodeURIComponent(JSON.stringify(o)) });
+    const [bu, et] = await Promise.all([
+      getJSON(PASSIO + '?getBuses=2', form({ s0: SYSTEM, sA: 1 })),
+      getJSON(PASSIO + '?eta=3&deviceId=0&stopIds=' + ETA_STOP + '&userId=' + SYSTEM),
+    ]);
+    const rows = [];
+    if (bu.ok && bu.json && bu.json.buses) {
+      const all = Object.entries(bu.json.buses).filter(([k, v]) => k !== '-1' && Array.isArray(v) && v[0]).map(([, v]) => v[0]);
+      const ugo = all.filter((x) => !/^cta/i.test(String(x.routeId)) && !+x.outOfService);
+      const names = [...new Set(ugo.map((x) => x.route))].sort();
+      rows.push(row(ugo.length ? 'ok' : 'warn', 'Shuttle positions', ugo.length + ' UGo shuttles reporting' + (names.length ? ': ' + names.join(', ') : ' (normal outside service hours)')));
+    } else rows.push(row('bad', 'Shuttle positions', 'Failing: ' + (bu.error || 'HTTP ' + bu.status)));
+    if (et.ok && et.json && et.json.ETAs) {
+      const preds = Object.entries(et.json.ETAs).filter(([k]) => k !== '0000').flatMap(([, v]) => Array.isArray(v) ? v : []).filter((x) => x && x.etaUtc && !+x.outdated);
+      rows.push(row(preds.length ? 'ok' : 'warn', 'Shuttle arrival times (ETA)', preds.length
+        ? preds.length + ' prediction' + (preds.length > 1 ? 's' : '') + ' at Reynolds Club, next ' + Math.max(0, Math.round((preds[0].etaUtc - Date.now() / 1000) / 60)) + ' min'
+        : 'Answering, but no predictions at Reynolds Club right now (normal when no shuttle is coming)'));
+    } else if (et.ok && et.json && et.json.error) rows.push(row('bad', 'Shuttle arrival times (ETA)', 'Passio says: ' + et.json.error));
+    else rows.push(row('bad', 'Shuttle arrival times (ETA)', 'Failing: ' + (et.error || 'HTTP ' + et.status)));
+    return card('UGo shuttles (Passio GO, from this browser)', rows);
+  }
+
+  // ---- the timetable file and the workflow that rebuilds it ----
+  async function scheduleChecks() {
+    const [sc, pub, runs] = await Promise.all([
+      getJSON('/assets/transit/schedule.json', {}, 30000),
+      fetch('/assets/transit/metra-published.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : '').catch(() => ''),
+      getJSON('https://api.github.com/repos/' + REPO + '/actions/workflows/update_transit.yml/runs?per_page=6'),
+    ]);
+    const rows = [];
+    if (sc.ok && sc.json && sc.json.generated) {
+      const age = (Date.now() - Date.parse(sc.json.generated.replace('Z', ':00Z'))) / 1000;
+      const by = {}; (sc.json.routes || []).forEach((r) => { by[r.agency] = (by[r.agency] || 0) + 1; });
+      rows.push(row(age > 10 * 86400 ? 'bad' : age > 5 * 86400 ? 'warn' : 'ok', 'Timetable built ' + ago(age),
+        (by.cta || 0) + ' CTA, ' + (by.metra || 0) + ' Metra, ' + (by.ugo || 0) + ' UGo routes · ' + (sc.json.stops || []).length + ' stops · ' + (new Blob([sc.text]).size / 1e6).toFixed(1) + ' MB'));
+    } else rows.push(row('bad', 'Timetable', 'Could not load schedule.json: ' + (sc.error || 'HTTP ' + sc.status)));
+    rows.push(row(pub.trim() ? 'ok' : 'warn', 'Metra schedule built from', pub.trim() || 'no record yet (metra-published.txt)'));
+    if (runs.ok && runs.json && Array.isArray(runs.json.workflow_runs)) {
+      const list = runs.json.workflow_runs;
+      const last = list[0], lastOk = list.find((x) => x.conclusion === 'success');
+      if (last) {
+        const lv = last.status !== 'completed' ? 'ok' : last.conclusion === 'success' ? 'ok' : 'bad';
+        rows.push(row(lv, '"Update transit schedules" last run ' + ago((Date.now() - Date.parse(last.created_at)) / 1000),
+          (last.status === 'completed' ? last.conclusion : last.status) + ' · ' + (last.event === 'schedule' ? 'scheduled' : last.event) +
+          (lastOk && lastOk !== last ? ' · last success ' + ago((Date.now() - Date.parse(lastOk.created_at)) / 1000) : '')));
+      }
+      const failed = list.filter((x) => x.conclusion === 'failure').length;
+      if (failed) rows.push(row('warn', failed + ' of the last ' + list.length + ' runs failed', 'See the Actions tab on GitHub'));
+    } else rows.push(row('warn', 'GitHub Actions', 'Could not read the run history (' + (runs.error || 'HTTP ' + runs.status) + '); GitHub allows 60 checks an hour without signing in'));
+    return card('Timetable and its updates', rows,
+      '<div class="detail" style="margin-top:6px"><a href="https://github.com/' + REPO + '/actions/workflows/update_transit.yml">Open the workflow on GitHub</a></div>');
+  }
+
+  async function run() {
+    $('refresh').disabled = true;
+    $('summary').innerHTML = '<span class="muted">Checking…</span>';
+    const [w, p, s] = await Promise.all([workerChecks(), passioChecks(), scheduleChecks()]);
+    if (w.auth !== 'ok') {
+      $('dash').hidden = true; $('login').hidden = false; $('refresh').disabled = false;
+      $('err').textContent = w.auth === 'wrong' ? 'Wrong password.' : 'The Worker has no status password yet (' + w.why + '). Add the secret STATUS_PASSWORD in Cloudflare.';
+      try { localStorage.removeItem(KEY); } catch (e) { /* private mode */ }
+      password = null;
+      return;
+    }
+    const cards = [...w.cards, p, s];
+    $('cards').innerHTML = cards.join('');
+    const bad = (cards.join('').match(/class="dot bad"/g) || []).length, warn = (cards.join('').match(/class="dot warn"/g) || []).length;
+    $('summary').innerHTML = '<span class="dot ' + (bad ? 'bad' : warn ? 'warn' : 'ok') + '" style="width:16px;height:16px;margin:0"></span>' +
+      esc(bad ? bad + ' problem' + (bad > 1 ? 's' : '') + (warn ? ', ' + warn + ' warning' + (warn > 1 ? 's' : '') : '') : warn ? 'Working, ' + warn + ' warning' + (warn > 1 ? 's' : '') : 'Everything is working');
+    $('when').textContent = 'Checked ' + new Date().toLocaleTimeString() + '. Each refresh makes one CTA bus and one CTA train request.';
+    $('refresh').disabled = false;
+  }
+
+  $('login').addEventListener('submit', (e) => {
+    e.preventDefault();
+    password = $('pw').value;
+    $('err').textContent = '';
+    try { if ($('remember').checked) localStorage.setItem(KEY, password); else localStorage.removeItem(KEY); } catch (er) { /* private mode */ }
+    $('login').hidden = true; $('dash').hidden = false;
+    run();
+  });
+  $('refresh').addEventListener('click', run);
+  $('forget').addEventListener('click', () => {
+    try { localStorage.removeItem(KEY); } catch (e) { /* private mode */ }
+    password = null; $('pw').value = ''; $('cards').innerHTML = ''; $('dash').hidden = true; $('login').hidden = false;
+  });
+  try { password = localStorage.getItem(KEY); } catch (e) { password = null; }
+  if (password) { $('login').hidden = true; $('dash').hidden = false; run(); }
+}
+</script>
+</body>
+</html>

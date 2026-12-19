@@ -11,11 +11,15 @@
  *   GET /metra                          Metra Electric and Rock Island trip
  *                                       updates (GTFS-realtime), as JSON
  *   GET /usage                          today's CTA request counts and the cap
+ *   GET /status                         health check of every feed, for the
+ *                                       status dashboard; needs the password
+ *                                       (Authorization: Bearer STATUS_PASSWORD)
  *
  * Secrets (wrangler secret put ...): CTA_BUS_KEY, CTA_TRAIN_KEY, METRA_TOKEN.
  * Vars (wrangler.toml): ALLOWED_ORIGINS, METRA_TRIPUPDATES_URL (default
  * https://gtfspublic.metrarr.com/gtfs/public/tripupdates; the token is sent
  * as "Authorization: Bearer", per Metra's developer page).
+ * Optional secret STATUS_PASSWORD: enables /status (off without it).
  * Optional D1 binding USAGE_DB: shares the daily CTA request count between
  * all copies of the Worker (see "Daily CTA budget" below).
  * See README.md for setup. Free plan: 100,000 requests a day.
@@ -138,6 +142,7 @@ export default {
     const cors = {
       'Access-Control-Allow-Origin': allowed.includes(origin) ? origin : (allowed[0] || '*'),
       'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      'Access-Control-Allow-Headers': 'Authorization',
       'Vary': 'Origin',
     };
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
@@ -151,6 +156,7 @@ export default {
       if (url.pathname === '/cta/train') return json(await ctaTrain(url, env, ctx), 200, cors);
       if (url.pathname === '/metra') return json(await metra(env), 200, cors);
       if (url.pathname === '/usage') return json(await usageReport(env), 200, cors);
+      if (url.pathname === '/status') return await status(request, env, ctx, cors);
       return json({ error: 'not found' }, 404, cors);
     } catch (e) {
       const error = String((e && e.message) || e);
@@ -161,11 +167,75 @@ export default {
   },
 };
 
-function json(obj, status, headers) {
+function json(obj, status, headers, cache = 'public, max-age=15') {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { ...headers, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=15' },
+    headers: { ...headers, 'Content-Type': 'application/json', 'Cache-Control': cache },
   });
+}
+
+// ---------------------------------------------------------------------------
+// /status: one health check of every feed, for the owner's dashboard. Needs
+// "Authorization: Bearer <STATUS_PASSWORD>" (a Worker secret); never cached.
+// Each check is one real request upstream (CTA ones count toward the daily
+// budget), run side by side, each failing on its own.
+const STATUS_CTA_TRAIN_STOP = '30212';   // Monroe, Red Line (southbound platform)
+
+function sameSecret(a, b) {               // compare without an early exit
+  a = String(a); b = String(b);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+
+async function status(request, env, ctx, cors) {
+  const noStore = 'no-store';
+  if (!env.STATUS_PASSWORD) return json({ error: 'STATUS_PASSWORD not set', off: true }, 503, cors, noStore);
+  const given = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!sameSecret(given, env.STATUS_PASSWORD)) {
+    await new Promise((r) => setTimeout(r, 500));   // slow down guessing
+    return json({ error: 'wrong password' }, 401, cors, noStore);
+  }
+  const check = async (fn) => {
+    const t0 = Date.now();
+    try { const r = await fn(); return { ok: true, ...r, ms: Date.now() - t0 }; }
+    catch (e) { return { ok: false, ms: Date.now() - t0, error: String((e && e.message) || e), off: e instanceof Off, paused: e instanceof Paused }; }
+  };
+  const [bus, train, metraFeed, budget] = await Promise.all([
+    check(async () => {
+      const key = needKey(env, 'CTA_BUS_KEY');
+      await spend('bus', env, ctx);
+      const j = await upstreamGet('https://www.ctabustracker.com/bustime/api/v3/gettime?format=json&key=' + encodeURIComponent(key));
+      const res = j['bustime-response'] || {};
+      if (!res.tm) throw new Error('CTA Bus Tracker: ' + ((res.error || []).map((e) => e.msg).join('; ') || 'no time in answer'));
+      return { detail: 'CTA Bus Tracker clock: ' + res.tm };
+    }),
+    check(async () => {
+      const key = needKey(env, 'CTA_TRAIN_KEY');
+      await spend('train', env, ctx);
+      const j = await upstreamGet('https://lapi.transitchicago.com/api/1.0/ttarrivals.aspx?outputType=JSON&key=' + encodeURIComponent(key) + '&stpid=' + STATUS_CTA_TRAIN_STOP);
+      const tt = j.ctatt || {};
+      if (tt.errCd != null && String(tt.errCd) !== '0') throw new Error('CTA Train Tracker: ' + (tt.errNm || 'error ' + tt.errCd));
+      const n = Array.isArray(tt.eta) ? tt.eta.length : tt.eta ? 1 : 0;
+      return { detail: n + ' Red Line arrivals predicted at Monroe' };
+    }),
+    check(async () => {
+      const m = await metra(env);
+      const age = m.feed_time ? Math.round(Date.now() / 1000 - m.feed_time) : null;
+      return { detail: m.trips.length + ' Metra Electric / Rock Island trips reporting', feed_age_s: age, stale: age != null && age > 15 * 60 };
+    }),
+    usageReport(env).catch((e) => ({ error: String(e && e.message || e) })),
+  ]);
+  return json({
+    at: Date.now(),
+    checks: { cta_bus: bus, cta_train: train, metra: metraFeed },
+    budget,
+    settings: {
+      CTA_BUS_KEY: !!env.CTA_BUS_KEY, CTA_TRAIN_KEY: !!env.CTA_TRAIN_KEY, METRA_TOKEN: !!env.METRA_TOKEN,
+      USAGE_DB: !!env.USAGE_DB, ALLOWED_ORIGINS: env.ALLOWED_ORIGINS || '',
+      METRA_TRIPUPDATES_URL: env.METRA_TRIPUPDATES_URL || '(default)',
+    },
+  }, 200, cors, noStore);
 }
 
 function stopParam(url) {
