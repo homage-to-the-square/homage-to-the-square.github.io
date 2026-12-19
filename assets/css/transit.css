@@ -160,6 +160,13 @@ html[data-theme="dark"] .tr-board th { color: #c8c8c8; }
 html[data-theme="dark"] .tr-board td,
 html[data-theme="dark"] .tr-board th { border-bottom-color: #555; }
 html[data-theme="dark"] .tr-map { border-color: #555; }
+/* Dark basemap: Esri's light gray tiles, inverted (see tileUrl in transit.js),
+   so roads and street names (drawn into the base tiles when zoomed in) turn
+   light on dark. Route lines and markers are in other panes and keep their
+   colors. */
+html[data-theme="dark"] .tr-tiles-base,
+html[data-theme="dark"] .tr-tiles-labels { filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9); }
+html[data-theme="dark"] .leaflet-container { background: #2a2a2a; }
 html[data-theme="dark"] .leaflet-popup-content-wrapper,
 html[data-theme="dark"] .leaflet-popup-tip { background: #2f2f2f; color: #f0f0f0; }
 html[data-theme="dark"] .leaflet-popup-content { color: #f0f0f0; }

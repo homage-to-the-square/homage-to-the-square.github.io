@@ -1157,11 +1157,13 @@
   function netStyle(color, rail) {
     return { color: lineColor(color), weight: rail ? 3.5 : 2, opacity: rail ? 0.75 : (isDark() ? 0.8 : 0.5) };
   }
-  // Esri's gray canvas basemap: no API key, few colors, so the transit lines
-  // stand out. Base and labels are separate layers.
+  // Esri's light gray canvas basemap: no API key, few colors, so the transit
+  // lines stand out. Base and labels are separate layers. In dark mode the
+  // same tiles are darkened by CSS (transit.css, .tr-tiles-base/-labels): Esri's
+  // own dark gray tiles sometimes reached browsers as the wrong place or
+  // blank, which left the map unreadable.
   function tileUrl(part) {
-    return 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_' + (isDark() ? 'Dark' : 'Light') +
-      '_Gray_' + part + '/MapServer/tile/{z}/{y}/{x}';
+    return 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_' + part + '/MapServer/tile/{z}/{y}/{x}';
   }
 
   function initMap() {
@@ -1177,13 +1179,12 @@
     var tileOpts = { maxZoom: 19, maxNativeZoom: 16 };
     tiles = [
       L.tileLayer(tileUrl('Base'), L.extend({
+        className: 'tr-tiles-base',
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &middot; Esri, HERE, Garmin &middot; Powered by <a href="https://www.esri.com/">Esri</a>'
       }, tileOpts)).addTo(map),
-      L.tileLayer(tileUrl('Reference'), tileOpts).addTo(map)
+      L.tileLayer(tileUrl('Reference'), L.extend({ className: 'tr-tiles-labels' }, tileOpts)).addTo(map)
     ];
     new MutationObserver(function () {
-      tiles[0].setUrl(tileUrl('Base'));
-      tiles[1].setUrl(tileUrl('Reference'));
       netLines.forEach(function (x) { x[0].setStyle(netStyle(x[1], x[2])); });
       if (state.tab === 'trip') drawSelected();
     }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
