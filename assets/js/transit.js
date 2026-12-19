@@ -636,6 +636,29 @@
       }).then(rtChanged);
   }
 
+  // Rough UGo arrival estimates (assets/js/ugo-estimate.js) for shuttles
+  // Passio reports a position for but predicts nothing about: from where the
+  // shuttle is on its route and the timetable's travel times between stops.
+  // Made once per position update; shown with an asterisk.
+  var EST_NOTE = 'Rough estimate: Passio predicts nothing for this shuttle, so the time comes from its position on the route and the timetable\u2019s travel times between stops.';
+  var ugoEst = { at: 0, by: {} }, ugoEstShown = false;
+  function ugoEstimates(route, si) {
+    var L = state.live;
+    if (!window.UgoEstimate || !L.ok || Date.now() - L.okAt > 3 * 60000) return [];
+    if (ugoEst.at !== L.okAt) {
+      ugoEst = { at: L.okAt, by: {} };
+      L.buses.forEach(function (b) {
+        if (b.cta || !b.ugoRoute) return;
+        var e = soft(function () { return window.UgoEstimate.forBus(D, b, L.okAt); });
+        if (!e) return;
+        e.stops.forEach(function (x) {
+          (ugoEst.by[x.si] = ugoEst.by[x.si] || []).push({ route: D.routes[e.route].id, secs: epochSecs(L.okAt / 1000 + x.inS) });
+        });
+      });
+    }
+    return (ugoEst.by[si] || []).filter(function (x) { return x.route === route.id; }).sort(function (a, b) { return a.secs - b.secs; });
+  }
+
   // Notes on the feeds the current render used that have no live data: one
   // line per feed, so a failing feed never hides the others.
   function rtNotes() {
@@ -653,6 +676,7 @@
       var l = paused[why], list = l.length < 3 ? l.join(' and ') : l.slice(0, -1).join(', ') + ' and ' + l[l.length - 1];
       return '<p class="tr-muted">Live ' + list + ' are paused ' + esc(why) + ', so those are schedule-only.</p>';
     });
+    if (ugoEstShown) notes.push('<p class="tr-muted">* ' + esc(EST_NOTE) + ' Usually within a few minutes.</p>');
     return Object.keys(seen).map(function (f) { return seen[f]; }).join('') + notes.join('');
   }
   // A short reason for a pause, from the Worker's message.
@@ -806,7 +830,14 @@
       if (!u) return '';
       var g = route.id.split(':')[1];
       var next = u.filter(function (x) { return (x.group === g || x.route === g) && x.secs >= now - 60; }).slice(0, 2);
-      if (!next.length) return '<span class="tr-rt none">Live: no shuttle predicted at this stop</span>';
+      if (!next.length) {
+        // Passio predicts nothing here: our rough estimate from a shuttle's position, if any.
+        var est = ugoEstimates(route, si).filter(function (x) { return x.secs >= now - 60; }).slice(0, 2);
+        if (!est.length) return '<span class="tr-rt none">Live: no shuttle predicted at this stop</span>';
+        ugoEstShown = true;
+        return '<span class="tr-rt" title="' + esc(EST_NOTE) + '">' + (compact ? 'Est.*: ' : 'Estimated* ' + esc(routeShort(route)) + ' at ' + esc(stopName(si)) + ': ') +
+          est.map(function (x) { return '~' + fmtWait(x.secs - now); }).join(', ') + '</span>';
+      }
       return '<span class="tr-rt">' + (compact ? 'Live: ' : 'Live ' + esc(routeShort(route)) + ' at ' + esc(stopName(si)) + ': ') +
         next.map(function (x) { return fmtWait(x.secs - now); }).join(', ') + '</span>';
     }
@@ -871,6 +902,7 @@
     if (!D) return;
     var out = $('tr-out');
     rtUsed = {};
+    ugoEstShown = false;
     if (state.tab === 'trip') out.innerHTML = renderTrip();
     else if (state.tab === 'near') out.innerHTML = renderNear();
     else if (state.tab === 'metra') out.innerHTML = renderMetra();

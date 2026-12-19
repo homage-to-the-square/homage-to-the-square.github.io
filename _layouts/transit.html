@@ -19,4 +19,5 @@ layout: default
   window.TRANSIT_DATA_URL = "{{ base_path }}/assets/transit/schedule.json";
   window.TRANSIT_LIVE_URL = {{ site.transit_live_url | default: "" | jsonify }};
 </script>
+<script src="{{ base_path }}/assets/js/ugo-estimate.js"></script>
 <script src="{{ base_path }}/assets/js/transit.js"></script>

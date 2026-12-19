@@ -102,6 +102,7 @@ sitemap: false
     </div></div>
   </section>
 </main>
+<script src="/assets/js/ugo-estimate.js"></script>
 <script>
 {
   const WORKER = String({{ site.transit_live_url | default: "" | jsonify }}).replace(/\/+$/, '');
@@ -227,19 +228,29 @@ sitemap: false
         }
         const list = [...routes.values()].sort((a, b) => a.name.localeCompare(b.name));
         const withEta = list.filter((r) => r.buses.some((b) => next[String(b.busName)]));
-        const without = list.filter((r) => !withEta.includes(r)).map((r) => r.name);
+        const without = list.filter((r) => !withEta.includes(r));
+        // Our own rough estimate for each shuttle Passio predicts nothing for.
+        const est = {};
+        if (window.UgoEstimate && sc.json) for (const r of without) for (const b of r.buses) {
+          const e = window.UgoEstimate.forBus(sc.json, b);
+          if (e) est[String(b.busName)] = { t: now + e.stops[0].inS, stop: sc.json.stops[e.stops[0].si][0] };
+        }
+        const estRoutes = without.filter((r) => r.buses.some((b) => est[String(b.busName)])).map((r) => r.name);
         rows.push(row(!list.length ? 'warn' : withEta.length === list.length ? 'ok' : withEta.length ? 'warn' : 'bad',
           list.length ? 'Shuttle ETAs on ' + withEta.length + ' of ' + list.length + ' routes' : 'Shuttle ETAs',
           !list.length ? 'No shuttles on the road, so nothing to predict (normal outside service hours)'
-            : without.length ? 'No predictions for ' + without.join(', ') + ' (shuttle reporting, but Passio predicts none of its stops)' : 'Every route with a shuttle on the road has predictions'));
+            : without.length ? 'No Passio predictions for ' + without.map((r) => r.name).join(', ') + ' (shuttle reporting, but Passio predicts none of its stops)' +
+              (estRoutes.length ? '; rough estimates* for ' + estRoutes.join(', ') : '') : 'Every route with a shuttle on the road has predictions'));
         // The dropdown: every shuttle and its next stop, by route.
         const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
         const items = list.map((r) => '<li><span class="name">' + esc(r.name) + '</span><ul>' + r.buses.slice().sort((a, b) => String(a.busName).localeCompare(String(b.busName))).map((b) => {
-          const n = next[String(b.busName)];
-          return '<li>Bus ' + esc(b.busName) + ': ' + (n ? 'next at <b>' + esc(n.stop) + '</b> ' + (n.t - now < 60 ? 'arriving now' : 'in ' + Math.round((n.t - now) / 60) + ' min (' + esc(clock(n.t)) + ')')
-            : '<span class="muted">no prediction</span>') + '</li>';
+          const n = next[String(b.busName)] || est[String(b.busName)], star = n && !next[String(b.busName)] ? '*' : '';
+          return '<li>Bus ' + esc(b.busName) + ': ' + (n ? 'next at <b>' + esc(n.stop) + '</b> ' + (n.t - now < 60 ? 'arriving now' + star
+            : 'in ' + (star ? '~' : '') + Math.round((n.t - now) / 60) + ' min' + star + ' (' + esc(clock(n.t)) + ')')
+            : '<span class="muted">no prediction' + (r.buses.length && !(sc.json && sc.json.routes.some((x) => x.agency === 'ugo' && x.long.toLowerCase() === String(r.name).toLowerCase())) ? ' (route not in the timetable)' : ' (off its route, or no more scheduled runs today)') + '</span>') + '</li>';
         }).join('') + '</ul></li>').join('');
-        if (list.length) extra = '<details class="table"><summary>Next stop for each shuttle</summary><ul class="buses">' + items + '</ul></details>';
+        if (list.length) extra = '<details class="table"><summary>Next stop for each shuttle</summary><ul class="buses">' + items + '</ul>' +
+          (Object.keys(est).some((k) => !next[k]) ? '<p class="detail" style="margin:6px 0 0">* Rough estimate: Passio predicts nothing for this shuttle, so the time comes from its position on the route and the timetable\u2019s travel times between stops. Usually within a few minutes, and a little optimistic.</p>' : '') + '</details>';
       } else rows.push(row('warn', 'Shuttle ETAs', Object.keys(next).length + ' shuttles have predictions (positions failed, so routes can\u2019t be counted)'));
     } else if (et.ok && et.json && et.json.error) rows.push(row('bad', 'Shuttle ETAs', 'Passio says: ' + et.json.error));
     else rows.push(row('bad', 'Shuttle ETAs', 'Failing: ' + (et.error || 'HTTP ' + et.status)));
