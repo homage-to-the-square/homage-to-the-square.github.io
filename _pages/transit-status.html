@@ -118,16 +118,25 @@ sitemap: false
         '<div class="meter"><span style="width:' + pct.toFixed(1) + '%;background:' + (pct >= 100 ? 'var(--bad)' : pct > 70 ? 'var(--warn)' : 'var(--ok)') + '"></span></div>';
     };
     const paused = ['bus', 'train'].some((a) => b[a] && b[a].paused);
-    const budget = card('CTA requests today (' + (b.day || '?') + ', Chicago)', [
-      row(paused ? 'bad' : 'ok', paused ? 'A key reached 90% and is paused' : 'Under the 90% safety stop', 'CTA allows ' + (b.limit || 100000).toLocaleString() + ' requests a day per key'),
-      row(b.shared_count ? 'ok' : 'warn', b.shared_count ? 'Shared count (D1 database connected)' : 'D1 database not connected', b.shared_count ? 'All Worker copies add up one count' : 'Each Worker copy counts only itself, so the 90% stop is weak. Bind a D1 database as USAGE_DB.'),
-    ], meter('bus', 'Bus key') + meter('train', 'Train key'));
+    const wk = b.worker || {}, wpct = wk.cap ? Math.min(100, 100 * (wk.used || 0) / wk.cap) : 0;
+    const workerMeter = '<div class="detail">Worker requests (' + esc(wk.day || '?') + ', UTC): ' + (wk.used || 0).toLocaleString() +
+      (wk.cap ? ' of ' + wk.cap.toLocaleString() + (wk.paused ? ' (feeds paused until midnight UTC)' : '') : ' (no WORKER_DAILY_CAP set)') + '</div>' +
+      (wk.cap ? '<div class="meter"><span style="width:' + wpct.toFixed(1) + '%;background:' + (wpct >= 100 ? 'var(--bad)' : wpct > 70 ? 'var(--warn)' : 'var(--ok)') + '"></span></div>' : '');
+    const budget = card('Requests today', [
+      row(paused ? 'bad' : 'ok', paused ? 'A CTA key reached its cap and is paused' : 'CTA keys under their cap (' + (b.day || '?') + ', Chicago)',
+        'Cap ' + (b.stop_at || 90000).toLocaleString() + ' per key (CTA_DAILY_CAP); CTA allows ' + (b.limit || 100000).toLocaleString()),
+      row(wk.paused ? 'bad' : 'ok', wk.paused ? 'Worker reached WORKER_DAILY_CAP: feeds paused' : wk.cap ? 'Worker under its daily cap' : 'No Worker daily cap',
+        'Cloudflare\u2019s free plan allows 100,000 requests a day for all your Workers together'),
+      row(b.shared_count ? 'ok' : 'warn', b.shared_count ? 'Shared count (D1 database connected)' : 'D1 database not connected', b.shared_count ? 'All Worker copies add up one count' : 'Each Worker copy counts only itself, so both daily caps are weak. Bind a D1 database as USAGE_DB.'),
+    ], meter('bus', 'Bus key') + meter('train', 'Train key') + workerMeter);
     const yes = (v) => v ? 'set' : 'missing';
     const settings = card('Worker settings', [
       row(s.CTA_BUS_KEY ? 'ok' : 'bad', 'CTA_BUS_KEY ' + yes(s.CTA_BUS_KEY)),
       row(s.CTA_TRAIN_KEY ? 'ok' : 'bad', 'CTA_TRAIN_KEY ' + yes(s.CTA_TRAIN_KEY)),
       row(s.METRA_TOKEN ? 'ok' : 'warn', 'METRA_TOKEN ' + yes(s.METRA_TOKEN)),
       row(/homage-to-the-square\.github\.io/.test(s.ALLOWED_ORIGINS || '') ? 'ok' : 'bad', 'ALLOWED_ORIGINS', s.ALLOWED_ORIGINS || '(empty: any site may use the Worker)'),
+      row(s.CTA_DAILY_CAP_invalid ? 'warn' : 'ok', 'CTA_DAILY_CAP ' + (s.CTA_DAILY_CAP || 90000).toLocaleString(), s.CTA_DAILY_CAP_invalid ? 'Set to something that isn\u2019t a whole number up to 100,000, so the default is used' : 'Per CTA key per day'),
+      row(s.WORKER_DAILY_CAP_invalid ? 'warn' : 'ok', 'WORKER_DAILY_CAP ' + (s.WORKER_DAILY_CAP ? s.WORKER_DAILY_CAP.toLocaleString() : 'not set'), s.WORKER_DAILY_CAP_invalid ? 'Set to something that isn\u2019t a whole number, so there is no cap' : s.WORKER_DAILY_CAP ? 'Requests to this Worker per UTC day' : 'No cap on this Worker\u2019s requests'),
       row('ok', 'Metra feed address', s.METRA_TRIPUPDATES_URL),
     ]);
     return { auth: 'ok', cards: [feeds, budget, settings], checkedAt: j.at };

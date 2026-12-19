@@ -78,7 +78,24 @@ each stop for 40 s, so viewers of the same stop usually share one call. One
 open tab costs about 80 Bus Tracker calls an hour; a key's default cap is
 100,000 a day.
 
-## Daily CTA budget (stops at 90%)
+## Daily caps (variables)
+
+Two optional **Text** variables (Settings → Variables and Secrets), changeable
+without touching the code; both need the D1 database below to count across all
+copies of the Worker:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `CTA_DAILY_CAP` | `90000` | Requests per CTA key per Chicago day before the Worker stops asking CTA until midnight (CTA's own limit is 100,000). |
+| `WORKER_DAILY_CAP` | none | Requests to this Worker per UTC day before its feeds answer "paused" until midnight UTC. Cloudflare's free plan allows 100,000 a day for **all** your Workers together, so this keeps transit from using up what other Workers share. `/status` and `/usage` keep answering. |
+
+Values must be whole numbers (e.g. `20000`); anything else falls back to the
+default, and `/status` says so. A cap only bounds the transit page's own use:
+Cloudflare counts a request before any code runs, so it can't stop someone
+calling the Worker directly (a separate Cloudflare account, or the paid plan,
+does).
+
+## Daily CTA budget (stops at CTA_DAILY_CAP, 90% by default)
 
 Each CTA key may make 100,000 requests a day, reset at midnight Chicago
 time. The Worker counts every request it sends to CTA, per key (answers it

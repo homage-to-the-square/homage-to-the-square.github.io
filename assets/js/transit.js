@@ -495,6 +495,7 @@
   var RT_KEEP_MS = 3 * 60000, RT_RETRY_MS = 90000, RT_RETRY_MAX_MS = 10 * 60000, RT_TIMEOUT_MS = 12000, RT_PAUSED_RETRY_MS = 30 * 60000;
   var rtOff = {};            // feed -> reason, for feeds that are not set up
   var rtPausedUntil = {};    // feed -> time; the Worker paused it for the day
+  var rtPausedWhy = {};      // feed -> the Worker's reason
   var RT_FEEDS = { 'cta-bus': 'CTA bus times', 'cta-train': 'CTA train times', metra: 'Metra delays', 'ugo-eta': 'UGo shuttle times' };
   function rtFeed(key) { return key.split(':')[0]; }
 
@@ -515,7 +516,7 @@
     e.err = errMsg(err);
     if (err.off) rtOff[rtFeed(key)] = e.err;
     // The whole feed is paused, not just this stop.
-    if (err.paused) rtPausedUntil[rtFeed(key)] = now + RT_PAUSED_RETRY_MS;
+    if (err.paused) { rtPausedUntil[rtFeed(key)] = now + RT_PAUSED_RETRY_MS; rtPausedWhy[rtFeed(key)] = e.err; }
     if (now - e.okAt > RT_KEEP_MS) e.data = null;
     // Paused for the day to stay within CTA's limit: look again now and then.
     e.wait = Math.min(Math.max(2 * e.wait, RT_RETRY_MS), RT_RETRY_MAX_MS);
@@ -639,15 +640,26 @@
   // line per feed, so a failing feed never hides the others.
   function rtNotes() {
     if (!liveOn()) return '';
-    var seen = {};
+    var seen = {}, paused = {};   // paused: reason -> [feed names]
     Object.keys(rtUsed).forEach(function (k) {
       var f = rtFeed(k), e = rt[k];
-      if (seen[f] || !e) return;
+      if (f in seen || !e) return;
       if (rtOff[f]) seen[f] = '<p class="tr-muted">Live ' + RT_FEEDS[f] + ' are not set up (' + esc(rtOff[f]) + '), so those are schedule-only.</p>';
-      else if (rtPausedUntil[f] && !e.data) seen[f] = '<p class="tr-muted">Live ' + RT_FEEDS[f] + ' are paused for the rest of the day to stay within CTA\u2019s daily request limit, so those are schedule-only.</p>';
+      else if (rtPausedUntil[f] && !e.data) { seen[f] = ''; (paused[pauseReason(rtPausedWhy[f])] = paused[pauseReason(rtPausedWhy[f])] || []).push(RT_FEEDS[f]); }
       else if (e.err && !e.data) seen[f] = '<p class="tr-warn">Live ' + RT_FEEDS[f] + ' unavailable right now (' + esc(e.err) + '); showing schedules and trying again.</p>';
     });
-    return Object.keys(seen).map(function (f) { return seen[f]; }).join('');
+    // Feeds paused for the same reason share one note.
+    var notes = Object.keys(paused).map(function (why) {
+      var l = paused[why], list = l.length < 3 ? l.join(' and ') : l.slice(0, -1).join(', ') + ' and ' + l[l.length - 1];
+      return '<p class="tr-muted">Live ' + list + ' are paused ' + esc(why) + ', so those are schedule-only.</p>';
+    });
+    return Object.keys(seen).map(function (f) { return seen[f]; }).join('') + notes.join('');
+  }
+  // A short reason for a pause, from the Worker's message.
+  function pauseReason(msg) {
+    if (/WORKER_DAILY_CAP/.test(msg || '')) return 'until tomorrow (the transit server reached its daily request cap)';
+    if (/CTA/.test(msg || '')) return 'until midnight to stay within CTA\u2019s daily request limit';
+    return 'for today';
   }
 
   // Runs fn; if live data trips it up, shows nothing instead of breaking the

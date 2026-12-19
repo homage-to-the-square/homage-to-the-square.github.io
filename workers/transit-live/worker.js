@@ -20,6 +20,8 @@
  * https://gtfspublic.metrarr.com/gtfs/public/tripupdates; the token is sent
  * as "Authorization: Bearer", per Metra's developer page).
  * Optional secret STATUS_PASSWORD: enables /status (off without it).
+ * Optional vars CTA_DAILY_CAP (default 90000) and WORKER_DAILY_CAP (default
+ * none): see "Daily budgets" below.
  * Optional D1 binding USAGE_DB: shares the daily CTA request count between
  * all copies of the Worker (see "Daily CTA budget" below).
  * See README.md for setup. Free plan: 100,000 requests a day.
@@ -40,25 +42,44 @@ const memo = new Map();        // per-isolate cache: url -> {at, body}
 
 // A feed that is not set up (its key is missing): not worth retrying.
 class Off extends Error {}
-// A feed paused for the rest of the Chicago day to stay within CTA's limit.
+// A feed paused until a daily allowance resets (CTA's or the Worker's own).
 class Paused extends Error {}
 
 // ---------------------------------------------------------------------------
-// Daily CTA budget. Each CTA key may make 100,000 requests a day (Bus Tracker
-// and Train Tracker guides), reset at midnight Chicago time. Every request
-// this Worker sends to CTA is counted per key, and at STOP_AT (90%) it stops
-// asking CTA until midnight. Cached answers cost nothing and are not counted.
+// Daily budgets.
+//
+// CTA: each CTA key may make 100,000 requests a day (Bus Tracker and Train
+// Tracker guides), reset at midnight Chicago time. Every request this Worker
+// sends to CTA is counted per key, and at CTA_DAILY_CAP (a variable; default
+// 90,000, i.e. 90%) it stops asking CTA until midnight. Cached answers cost
+// nothing and are not counted.
+//
+// Worker: Cloudflare's free plan allows 100,000 Worker requests a day for the
+// whole account (all Workers together), reset at midnight UTC. If the
+// variable WORKER_DAILY_CAP is set, this Worker counts every request it gets
+// and, once the day's count reaches the cap, answers the feeds with "paused"
+// (the transit page then stops asking until the next day), so it can't use up
+// the allowance other Workers share. /status and /usage keep answering.
+// Requests are counted by Cloudflare before any code runs, so this bounds the
+// transit page's own use; it can't stop someone calling the Worker directly.
 //
 // Cloudflare runs several copies of the Worker, each with its own memory, so
-// with a D1 database bound as USAGE_DB each copy adds its count to a shared
-// table every FLUSH_MS (or FLUSH_EVERY requests) and reads back the total.
-// Without USAGE_DB each copy only knows its own count, which is a much weaker
-// guard: bind the database.
+// with a D1 database bound as USAGE_DB each copy adds its counts to a shared
+// table every FLUSH_MS (or FLUSH_EVERY requests) and reads back the totals.
+// Without USAGE_DB each copy only knows its own counts: a much weaker guard.
 const CTA_DAILY_LIMIT = 100000;
-const STOP_AT = Math.floor(CTA_DAILY_LIMIT * 0.9);
+const DEFAULT_CTA_CAP = Math.floor(CTA_DAILY_LIMIT * 0.9);
 const FLUSH_MS = 15000, FLUSH_EVERY = 25;
-const APIS = ['bus', 'train'];
-const usage = { day: '', total: { bus: 0, train: 0 }, pending: { bus: 0, train: 0 }, syncedAt: 0, syncing: null, tableReady: false };
+
+// A whole-number variable, or the fallback when it's missing or not usable.
+function intVar(v, fallback, max) {
+  const n = Number(String(v == null ? '' : v).replace(/[,_\s]/g, ''));
+  return Number.isInteger(n) && n > 0 && n <= max ? n : fallback;
+}
+const ctaCap = (env) => intVar(env.CTA_DAILY_CAP, DEFAULT_CTA_CAP, CTA_DAILY_LIMIT);
+// Set, but not a usable number (so the default is used): shown on /status.
+const badVar = (v, max) => v != null && String(v).trim() !== '' && intVar(v, -1, max) === -1;
+const workerCap = (env) => intVar(env.WORKER_DAILY_CAP, 0, 10000000);   // 0: no cap
 
 function chicagoParts(now) {
   const p = {};
@@ -67,56 +88,80 @@ function chicagoParts(now) {
   return p;
 }
 function chicagoDay(now = Date.now()) { const p = chicagoParts(now); return p.year + '-' + p.month + '-' + p.day; }
+function utcDay(now = Date.now()) { return new Date(now).toISOString().slice(0, 10); }
 function secsToChicagoMidnight(now = Date.now()) {
   const p = chicagoParts(now);
   return 86400 - (+p.hour * 3600 + +p.minute * 60 + +p.second);
 }
-function rollDay() {
-  const day = chicagoDay();
-  if (usage.day !== day) {
-    usage.day = day;
-    for (const a of APIS) { usage.total[a] = 0; usage.pending[a] = 0; }
-    usage.syncedAt = 0;
+function secsToUtcMidnight(now = Date.now()) { return 86400 - Math.floor((now % 86400000) / 1000); }
+
+// Counters and the day each one runs by.
+const COUNTERS = { bus: chicagoDay, train: chicagoDay, worker: utcDay };
+const usage = { c: {}, syncedAt: 0, syncing: null, tableReady: false };
+for (const k of Object.keys(COUNTERS)) usage.c[k] = { day: '', total: 0, pending: 0 };
+function roll(k) {
+  const c = usage.c[k], day = COUNTERS[k]();
+  if (c.day !== day) { c.day = day; c.total = 0; c.pending = 0; usage.syncedAt = 0; }
+  return c;
+}
+const used = (k) => { const c = roll(k); return c.total + c.pending; };
+const pendingAll = () => Object.values(usage.c).reduce((n, c) => n + c.pending, 0);
+function flushSoon(env, ctx) {
+  if (!env.USAGE_DB) return;
+  if (pendingAll() >= FLUSH_EVERY || Date.now() - usage.syncedAt > FLUSH_MS) {
+    const p = sync(env).catch(() => {});
+    if (ctx && ctx.waitUntil) ctx.waitUntil(p);
   }
 }
-const used = (api) => usage.total[api] + usage.pending[api];
 
 // Call before each request to CTA: throws Paused once the day's budget is
 // used up, otherwise counts the request.
 async function spend(api, env, ctx) {
-  rollDay();
+  roll(api);
   // Make sure this copy has heard the shared total recently before deciding.
   if (env.USAGE_DB && Date.now() - usage.syncedAt > FLUSH_MS) await sync(env).catch(() => {});
-  if (used(api) >= STOP_AT) {
+  if (used(api) >= ctaCap(env)) {
     const h = Math.ceil(secsToChicagoMidnight() / 3600);
     throw new Paused('paused for today to stay within CTA\'s daily request limit; back after midnight, in about ' + h + ' h');
   }
-  usage.pending[api]++;
-  if (env.USAGE_DB && usage.pending.bus + usage.pending.train >= FLUSH_EVERY) {
-    const p = sync(env).catch(() => {});
-    if (ctx && ctx.waitUntil) ctx.waitUntil(p);
-  }
+  usage.c[api].pending++;
+  flushSoon(env, ctx);
+}
+
+// Called for every request the Worker gets. Returns a reason to refuse it
+// when WORKER_DAILY_CAP is set and reached, else null.
+function countRequest(env, ctx) {
+  roll('worker');
+  const cap = workerCap(env), over = cap > 0 && used('worker') >= cap;
+  usage.c.worker.pending++;
+  flushSoon(env, ctx);
+  if (!over) return null;
+  return 'paused for today: this Worker has used its daily request allowance (WORKER_DAILY_CAP ' + cap +
+    '); back after midnight UTC, in about ' + Math.ceil(secsToUtcMidnight() / 3600) + ' h';
 }
 
 // Adds this copy's pending counts to the shared table and reads the totals.
 function sync(env) {
   if (usage.syncing) return usage.syncing;
   usage.syncing = (async () => {
-    const db = env.USAGE_DB, day = usage.day;
+    const db = env.USAGE_DB;
+    const keys = Object.keys(COUNTERS);
+    keys.forEach(roll);
     if (!usage.tableReady) {
       await db.prepare('CREATE TABLE IF NOT EXISTS cta_usage (day TEXT NOT NULL, api TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, api))').run();
-      await db.prepare('DELETE FROM cta_usage WHERE day < ?').bind(chicagoDay(Date.now() - 8 * 86400000)).run();
+      await db.prepare('DELETE FROM cta_usage WHERE day < ?').bind(utcDay(Date.now() - 8 * 86400000)).run();
       usage.tableReady = true;
     }
-    const add = { ...usage.pending };
-    const res = await db.batch(APIS.map((a) => add[a] > 0
-      ? db.prepare('INSERT INTO cta_usage (day, api, n) VALUES (?, ?, ?) ON CONFLICT (day, api) DO UPDATE SET n = n + excluded.n RETURNING n').bind(day, a, add[a])
-      : db.prepare('SELECT n FROM cta_usage WHERE day = ? AND api = ?').bind(day, a)));
-    if (usage.day !== day) return;          // the day changed while we waited
-    APIS.forEach((a, i) => {
+    const snap = keys.map((k) => ({ k, day: usage.c[k].day, add: usage.c[k].pending }));
+    const res = await db.batch(snap.map((x) => x.add > 0
+      ? db.prepare('INSERT INTO cta_usage (day, api, n) VALUES (?, ?, ?) ON CONFLICT (day, api) DO UPDATE SET n = n + excluded.n RETURNING n').bind(x.day, x.k, x.add)
+      : db.prepare('SELECT n FROM cta_usage WHERE day = ? AND api = ?').bind(x.day, x.k)));
+    snap.forEach((x, i) => {
+      const c = usage.c[x.k];
+      if (c.day !== x.day) return;          // the day changed while we waited
       const row = res[i] && res[i].results && res[i].results[0];
-      usage.pending[a] -= add[a];
-      usage.total[a] = row ? Number(row.n) || 0 : usage.total[a] + add[a];
+      c.pending -= x.add;
+      c.total = row ? Number(row.n) || 0 : c.total + x.add;
     });
     usage.syncedAt = Date.now();
   })().finally(() => { usage.syncing = null; });
@@ -124,10 +169,11 @@ function sync(env) {
 }
 
 async function usageReport(env) {
-  rollDay();
   if (env.USAGE_DB) await sync(env).catch(() => {});
-  const out = { day: usage.day, limit: CTA_DAILY_LIMIT, stop_at: STOP_AT, shared_count: !!env.USAGE_DB };
-  for (const a of APIS) out[a] = { used: used(a), paused: used(a) >= STOP_AT };
+  const cap = ctaCap(env), wcap = workerCap(env);
+  const out = { day: roll('bus').day, limit: CTA_DAILY_LIMIT, stop_at: cap, shared_count: !!env.USAGE_DB };
+  for (const a of ['bus', 'train']) out[a] = { used: used(a), paused: used(a) >= cap };
+  out.worker = { day: roll('worker').day, used: used('worker'), cap: wcap || null, paused: wcap > 0 && used('worker') >= wcap };
   return out;
 }
 function needKey(env, name) {
@@ -137,6 +183,7 @@ function needKey(env, name) {
 
 export default {
   async fetch(request, env, ctx) {
+    const overCap = countRequest(env, ctx);
     const origin = request.headers.get('Origin') || '';
     const allowed = (env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
     const cors = {
@@ -151,6 +198,8 @@ export default {
     if (origin && allowed.length && !allowed.includes(origin)) return json({ error: 'origin not allowed' }, 403, cors);
 
     const url = new URL(request.url);
+    // Over WORKER_DAILY_CAP: the feeds pause; /status and /usage still answer.
+    if (overCap && url.pathname !== '/status' && url.pathname !== '/usage') return json({ error: overCap, paused: true }, 503, cors);
     try {
       if (url.pathname === '/cta/bus') return json(await ctaBus(url, env, ctx), 200, cors);
       if (url.pathname === '/cta/train') return json(await ctaTrain(url, env, ctx), 200, cors);
@@ -233,6 +282,8 @@ async function status(request, env, ctx, cors) {
     settings: {
       CTA_BUS_KEY: !!env.CTA_BUS_KEY, CTA_TRAIN_KEY: !!env.CTA_TRAIN_KEY, METRA_TOKEN: !!env.METRA_TOKEN,
       USAGE_DB: !!env.USAGE_DB, ALLOWED_ORIGINS: env.ALLOWED_ORIGINS || '',
+      CTA_DAILY_CAP: ctaCap(env), CTA_DAILY_CAP_invalid: badVar(env.CTA_DAILY_CAP, CTA_DAILY_LIMIT),
+      WORKER_DAILY_CAP: workerCap(env) || null, WORKER_DAILY_CAP_invalid: badVar(env.WORKER_DAILY_CAP, 10000000),
       METRA_TRIPUPDATES_URL: env.METRA_TRIPUPDATES_URL || '(default)',
     },
   }, 200, cors, noStore);
