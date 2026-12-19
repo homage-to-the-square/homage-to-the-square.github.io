@@ -585,7 +585,7 @@
   }
 
   // UGo shuttle arrival times from Passio GO: the request its own app uses
-  // (undocumented; found with /transit/passio-test/). Passio's stop ids and
+  // (undocumented; found by testing in Dec 2026). Passio's stop ids and
   // route group ids are the ones in our timetable (its GTFS). Every UGo stop
   // a render asks about goes in one request, straight from the browser, as
   // the shuttle positions already do. Answers: { ETAs: { stopId: [{ etaUtc,
