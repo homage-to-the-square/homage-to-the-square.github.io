@@ -61,6 +61,9 @@ sitemap: false
   .tip .t { color: var(--muted); margin-bottom: 2px; }
   details.table { margin-top: 8px; font-size: 13.5px; }
   details.table summary { cursor: pointer; color: var(--muted); }
+  ul.buses { margin: 6px 0 0; padding-left: 18px; font-size: 13.5px; }
+  ul.buses ul { margin: 0 0 4px; padding-left: 16px; list-style: disc; }
+  ul.buses > li { list-style: none; margin-left: -18px; margin-top: 4px; }
   .tbl { max-height: 260px; overflow: auto; margin-top: 6px; }
   .tbl table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
   .tbl th, .tbl td { text-align: right; padding: 2px 8px; border-bottom: 1px solid var(--line); }
@@ -102,7 +105,7 @@ sitemap: false
 <script>
 {
   const WORKER = String({{ site.transit_live_url | default: "" | jsonify }}).replace(/\/+$/, '');
-  const PASSIO = 'https://passiogo.com/mapGetData.php', SYSTEM = '1068', ETA_STOP = '8579';   // Reynolds Club
+  const PASSIO = 'https://passiogo.com/mapGetData.php', SYSTEM = '1068';
   const REPO = 'homage-to-the-square/homage-to-the-square.github.io';
   const KEY = 'uoc-transit-status-pw';
   const $ = (id) => document.getElementById(id);
@@ -181,33 +184,72 @@ sitemap: false
   }
 
   // ---- Passio, from this browser, as the transit page does ----
-  async function passioChecks() {
+  // Positions: every UGo shuttle reporting. Arrival times: one request for
+  // every UGo stop in our timetable (plus Passio's Medical Shuttle stop, which
+  // the timetable lacks); a shuttle's next stop is its soonest prediction.
+  // Predictions and shuttles share busName and routeId.
+  const EXTRA_UGO_STOPS = ['10103'];   // Medical Stop (Medical Shuttle)
+  async function passioChecks(schedP) {
     const form = (o) => ({ method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'json=' + encodeURIComponent(JSON.stringify(o)) });
-    const [bu, et] = await Promise.all([
-      getJSON(PASSIO + '?getBuses=2', form({ s0: SYSTEM, sA: 1 })),
-      getJSON(PASSIO + '?eta=3&deviceId=0&stopIds=' + ETA_STOP + '&userId=' + SYSTEM),
-    ]);
+    const [bu, sc] = await Promise.all([getJSON(PASSIO + '?getBuses=2', form({ s0: SYSTEM, sA: 1 })), schedP]);
+    const stopIds = [...new Set([...((sc.json && sc.json.stops) || []).filter((x) => x[3] === 'ugo').map((x) => String(x[4])), ...EXTRA_UGO_STOPS])];
+    const et = await getJSON(PASSIO + '?eta=3&deviceId=0&stopIds=' + stopIds.map(encodeURIComponent).join(',') + '&userId=' + SYSTEM);
     const rows = [];
+    let ugo = null;
     if (bu.ok && bu.json && bu.json.buses) {
       const all = Object.entries(bu.json.buses).filter(([k, v]) => k !== '-1' && Array.isArray(v) && v[0]).map(([, v]) => v[0]);
-      const ugo = all.filter((x) => !/^cta/i.test(String(x.routeId)) && !+x.outOfService);
+      ugo = all.filter((x) => !/^cta/i.test(String(x.routeId)) && !+x.outOfService);
       const names = [...new Set(ugo.map((x) => x.route))].sort();
       rows.push(row(ugo.length ? 'ok' : 'warn', 'Shuttle positions', ugo.length + ' UGo shuttles reporting' + (names.length ? ': ' + names.join(', ') : ' (normal outside service hours)')));
     } else rows.push(row('bad', 'Shuttle positions', 'Failing: ' + (bu.error || 'HTTP ' + bu.status)));
+
+    let extra = '';
+    const now = Date.now() / 1000;
     if (et.ok && et.json && et.json.ETAs) {
-      const preds = Object.entries(et.json.ETAs).filter(([k]) => k !== '0000').flatMap(([, v]) => Array.isArray(v) ? v : []).filter((x) => x && x.etaUtc && !+x.outdated);
-      rows.push(row(preds.length ? 'ok' : 'warn', 'Shuttle arrival times (ETA)', preds.length
-        ? preds.length + ' prediction' + (preds.length > 1 ? 's' : '') + ' at Reynolds Club, next ' + Math.max(0, Math.round((preds[0].etaUtc - Date.now() / 1000) / 60)) + ' min'
-        : 'Answering, but no predictions at Reynolds Club right now (normal when no shuttle is coming)'));
-    } else if (et.ok && et.json && et.json.error) rows.push(row('bad', 'Shuttle arrival times (ETA)', 'Passio says: ' + et.json.error));
-    else rows.push(row('bad', 'Shuttle arrival times (ETA)', 'Failing: ' + (et.error || 'HTTP ' + et.status)));
-    return card('UGo shuttles (Passio GO, from this browser)', rows);
+      // Each shuttle's soonest prediction, by bus number.
+      const next = {};
+      for (const [sid, v] of Object.entries(et.json.ETAs)) {
+        if (sid === '0000' || !Array.isArray(v)) continue;
+        for (const x of v) {
+          if (!x || +x.OOS === 1 || +x.outdated === 1) continue;
+          const t = +(x.etaUtc != null ? x.etaUtc : x.arrivalTimestamp);
+          if (!isFinite(t) || t < now - 60) continue;
+          const bus = String(x.busName || '');
+          if (!next[bus] || t < next[bus].t) next[bus] = { t, stop: (x.theStop && x.theStop.name) || 'stop ' + sid, route: String(x.routeId || '') };
+        }
+      }
+      if (ugo) {
+        // Routes with a shuttle on the road, and whether any of their shuttles has a prediction.
+        const routes = new Map();
+        for (const b of ugo) {
+          const r = routes.get(String(b.routeId)) || { name: b.route, buses: [] };
+          r.buses.push(b); routes.set(String(b.routeId), r);
+        }
+        const list = [...routes.values()].sort((a, b) => a.name.localeCompare(b.name));
+        const withEta = list.filter((r) => r.buses.some((b) => next[String(b.busName)]));
+        const without = list.filter((r) => !withEta.includes(r)).map((r) => r.name);
+        rows.push(row(!list.length ? 'warn' : withEta.length === list.length ? 'ok' : withEta.length ? 'warn' : 'bad',
+          list.length ? 'Shuttle ETAs on ' + withEta.length + ' of ' + list.length + ' routes' : 'Shuttle ETAs',
+          !list.length ? 'No shuttles on the road, so nothing to predict (normal outside service hours)'
+            : without.length ? 'No predictions for ' + without.join(', ') + ' (shuttle reporting, but Passio predicts none of its stops)' : 'Every route with a shuttle on the road has predictions'));
+        // The dropdown: every shuttle and its next stop, by route.
+        const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        const items = list.map((r) => '<li><span class="name">' + esc(r.name) + '</span><ul>' + r.buses.slice().sort((a, b) => String(a.busName).localeCompare(String(b.busName))).map((b) => {
+          const n = next[String(b.busName)];
+          return '<li>Bus ' + esc(b.busName) + ': ' + (n ? 'next at <b>' + esc(n.stop) + '</b> ' + (n.t - now < 60 ? 'arriving now' : 'in ' + Math.round((n.t - now) / 60) + ' min (' + esc(clock(n.t)) + ')')
+            : '<span class="muted">no prediction</span>') + '</li>';
+        }).join('') + '</ul></li>').join('');
+        if (list.length) extra = '<details class="table"><summary>Next stop for each shuttle</summary><ul class="buses">' + items + '</ul></details>';
+      } else rows.push(row('warn', 'Shuttle ETAs', Object.keys(next).length + ' shuttles have predictions (positions failed, so routes can\u2019t be counted)'));
+    } else if (et.ok && et.json && et.json.error) rows.push(row('bad', 'Shuttle ETAs', 'Passio says: ' + et.json.error));
+    else rows.push(row('bad', 'Shuttle ETAs', 'Failing: ' + (et.error || 'HTTP ' + et.status)));
+    return card('UGo shuttles (Passio GO, from this browser)', rows, extra);
   }
 
   // ---- the timetable file and the workflow that rebuilds it ----
-  async function scheduleChecks() {
+  async function scheduleChecks(schedP) {
     const [sc, pub, runs] = await Promise.all([
-      getJSON('/assets/transit/schedule.json', {}, 30000),
+      schedP,
       fetch('/assets/transit/metra-published.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : '').catch(() => ''),
       getJSON('https://api.github.com/repos/' + REPO + '/actions/workflows/update_transit.yml/runs?per_page=6'),
     ]);
@@ -359,7 +401,8 @@ sitemap: false
   async function run() {
     $('refresh').disabled = true;
     $('summary').innerHTML = '<span class="muted">Checking…</span>';
-    const [w, p, s] = await Promise.all([workerChecks(), passioChecks(), scheduleChecks(), loadHistory()]);
+    const schedP = getJSON('/assets/transit/schedule.json', {}, 30000);   // shared by both checks
+    const [w, p, s] = await Promise.all([workerChecks(), passioChecks(schedP), scheduleChecks(schedP), loadHistory()]);
     if (w.auth !== 'ok') {
       $('dash').hidden = true; $('login').hidden = false; $('refresh').disabled = false;
       $('err').textContent = w.auth === 'wrong' ? 'Wrong password.' : 'The Worker has no status password yet (' + w.why + '). Add the secret STATUS_PASSWORD in Cloudflare.';
