@@ -1026,10 +1026,6 @@
     var html = '';
     if (!r.groups.length) {
       html += '<p class="tr-muted">' + (r.walk <= MAX_WALK_ONLY_S ? 'No ride beats walking' : 'No trips found') + ' in the next ' + HORIZON_S / 3600 + ' hours.</p>';
-    } else {
-      html += '<p class="tr-muted tr-tip">' + (!networkOn() ? 'Click an option to see it on the map.'
-        : state.focus ? 'Showing only the selected trip on the map. Click it again (or “Show all lines”) to see every line.'
-        : 'Click an option to show just that trip on the map.') + '</p>';
     }
     r.groups.forEach(function (g, k) {
       var o = g.best;

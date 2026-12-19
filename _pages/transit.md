@@ -30,7 +30,7 @@ permalink: /transit/
         </span>
       </label>
       <p class="tr-hint" id="tr-when-err" role="alert" hidden></p>
-      <p class="tr-hint">Tip: click or tap anywhere on the map to start or end a trip there.</p>
+      <p class="tr-hint">Click or tap anywhere on the map to start or end a trip there.</p>
     </form>
 
     <div class="tr-tabs" role="tablist">

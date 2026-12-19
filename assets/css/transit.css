@@ -90,7 +90,6 @@
 .tr-opt-walk:hover { border-color: #e3e3e3; box-shadow: none; }
 .tr-opt-live { margin-top: 0.25rem; font-size: 0.72rem; line-height: 1.5; }
 .tr-arrow { color: #888; margin: 0 0.25rem 0 0; font-weight: 700; }
-.tr-tip { margin: 0 0 0.4rem; font-size: 0.72rem; }
 .tr-rt { color: #1d6b2c; font-weight: 600; }
 .tr-rt.late { color: #a12a1b; }
 .tr-rt.none { color: #888; font-weight: 400; }
