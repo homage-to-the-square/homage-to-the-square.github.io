@@ -495,7 +495,7 @@
   var RT_KEEP_MS = 3 * 60000, RT_RETRY_MS = 90000, RT_RETRY_MAX_MS = 10 * 60000, RT_TIMEOUT_MS = 12000, RT_PAUSED_RETRY_MS = 30 * 60000;
   var rtOff = {};            // feed -> reason, for feeds that are not set up
   var rtPausedUntil = {};    // feed -> time; the Worker paused it for the day
-  var RT_FEEDS = { 'cta-bus': 'CTA bus times', 'cta-train': 'CTA train times', metra: 'Metra delays' };
+  var RT_FEEDS = { 'cta-bus': 'CTA bus times', 'cta-train': 'CTA train times', metra: 'Metra delays', 'ugo-eta': 'UGo shuttle times' };
   function rtFeed(key) { return key.split(':')[0]; }
 
   function rtEntry(key) {
@@ -582,6 +582,57 @@
     }, function (err) {
       ids.forEach(function (id) { rtDone('cta-bus:' + id, rt['cta-bus:' + id], null, err); });
     }).then(rtChanged);
+  }
+
+  // UGo shuttle arrival times from Passio GO: the request its own app uses
+  // (undocumented; found with /transit/passio-test/). Passio's stop ids and
+  // route group ids are the ones in our timetable (its GTFS). Every UGo stop
+  // a render asks about goes in one request, straight from the browser, as
+  // the shuttle positions already do. Answers: { ETAs: { stopId: [{ etaUtc,
+  // secondsSpent, routeGroupId, routeId, busName, outdated, OOS }] } }; a stop
+  // with nothing coming may be missing or listed under "0000".
+  var ugoWant = {}, ugoTimer = null;
+  function ugoGet(id) {
+    if (!liveOn()) return null;
+    var key = 'ugo-eta:' + id, e = rtEntry(key);
+    if (rtStale(key, e)) {
+      e.busy = true;
+      ugoWant[id] = 1;
+      if (!ugoTimer) ugoTimer = setTimeout(ugoFlush, 0);
+    }
+    return e.data;
+  }
+  function ugoFlush() {
+    ugoTimer = null;
+    var ids = Object.keys(ugoWant);
+    ugoWant = {};
+    for (var i = 0; i < ids.length; i += 10) ugoBatch(ids.slice(i, i + 10));
+  }
+  function ugoBatch(ids) {
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = ctl && setTimeout(function () { ctl.abort(); }, RT_TIMEOUT_MS);
+    fetch(PASSIO + '?eta=3&deviceId=0&stopIds=' + ids.map(encodeURIComponent).join(',') + '&userId=' + PASSIO_SYSTEM, ctl ? { signal: ctl.signal } : {})
+      .then(function (r) { clearTimeout(timer); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (j) {
+        var E = (j && j.ETAs) || {}, by = {};
+        Object.keys(E).forEach(function (sid) {
+          arr(E[sid]).forEach(function (x) {
+            if (!x || typeof x !== 'object' || +x.OOS === 1 || +x.outdated === 1) return;
+            var t = num(x.etaUtc != null ? x.etaUtc : x.arrivalTimestamp), left = num(x.secondsSpent);
+            if (t == null && left != null && left < 86400) t = Date.now() / 1000 + left;
+            if (t == null) return;
+            (by[sid] = by[sid] || []).push({ group: String(x.routeGroupId == null ? '' : x.routeGroupId), route: String(x.routeId == null ? '' : x.routeId), secs: epochSecs(t), bus: x.busName || '' });
+          });
+        });
+        return ids.map(function (id) { return (by[id] || []).sort(function (a, b) { return a.secs - b.secs; }); });
+      })
+      .then(function (lists) {
+        ids.forEach(function (id, k) { rtDone('ugo-eta:' + id, rt['ugo-eta:' + id], lists[k], null); });
+      }, function (err) {
+        clearTimeout(timer);
+        var e = new Error(err && err.name === 'AbortError' ? 'no answer in time' : errMsg(err));
+        ids.forEach(function (id) { rtDone('ugo-eta:' + id, rt['ugo-eta:' + id], null, e); });
+      }).then(rtChanged);
   }
 
   // Notes on the feeds the current render used that have no live data: one
@@ -735,6 +786,17 @@
       if (m.skipped) return '<span class="tr-rt late">Live: this train will not stop here</span>';
       return m.delay >= 120 ? '<span class="tr-rt late">Live: Metra ' + Math.round(m.delay / 60) + ' min late</span>'
         : '<span class="tr-rt">Live: Metra on time</span>';
+    }
+    if (route.agency === 'ugo') {
+      // Passio predicts about the next hour; match by route group (our route id).
+      if (dep - now > 60 * 60) return '';
+      var u = ugoGet(String(D.stops[si][4]));
+      if (!u) return '';
+      var g = route.id.split(':')[1];
+      var next = u.filter(function (x) { return (x.group === g || x.route === g) && x.secs >= now - 60; }).slice(0, 2);
+      if (!next.length) return '<span class="tr-rt none">Live: no shuttle predicted at this stop</span>';
+      return '<span class="tr-rt">' + (compact ? 'Live: ' : 'Live ' + esc(routeShort(route)) + ' at ' + esc(stopName(si)) + ': ') +
+        next.map(function (x) { return fmtWait(x.secs - now); }).join(', ') + '</span>';
     }
     if (route.agency !== 'cta') return '';
     // Bus and Train Tracker only predict about 30 minutes ahead.
