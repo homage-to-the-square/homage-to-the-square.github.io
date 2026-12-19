@@ -5,7 +5,7 @@ layout: default
 {% include base_path %}
 
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin=""/>
-<link rel="stylesheet" href="{{ base_path }}/assets/css/transit.css"/>
+<link rel="stylesheet" href="{{ base_path }}/assets/css/transit.css?v={{ site.time | date: "%s" }}"/>
 
 <div id="main" role="main" class="transit-main">
   <article class="transit-page">
@@ -19,5 +19,5 @@ layout: default
   window.TRANSIT_DATA_URL = "{{ base_path }}/assets/transit/schedule.json";
   window.TRANSIT_LIVE_URL = {{ site.transit_live_url | default: "" | jsonify }};
 </script>
-<script src="{{ base_path }}/assets/js/ugo-estimate.js"></script>
-<script src="{{ base_path }}/assets/js/transit.js"></script>
+<script src="{{ base_path }}/assets/js/ugo-estimate.js?v={{ site.time | date: "%s" }}"></script>
+<script src="{{ base_path }}/assets/js/transit.js?v={{ site.time | date: "%s" }}"></script>

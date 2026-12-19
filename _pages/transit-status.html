@@ -102,7 +102,7 @@ sitemap: false
     </div></div>
   </section>
 </main>
-<script src="/assets/js/ugo-estimate.js"></script>
+<script src="/assets/js/ugo-estimate.js?v={{ site.time | date: "%s" }}"></script>
 <script>
 {
   const WORKER = String({{ site.transit_live_url | default: "" | jsonify }}).replace(/\/+$/, '');
