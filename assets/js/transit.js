@@ -98,6 +98,63 @@
     return moment(n.y, n.m, n.d, n.t);
   }
 
+  // ---- typed "leave at" time and date ----
+  function fmtDate(y, m, d) { return m + '/' + d + '/' + y; }
+  // "11:30 pm", "1130p", "11.30", "23:30", "noon" -> secs after midnight, or
+  // null. Without am/pm, 1-12 is the next time it comes round from now if the
+  // date is today, else 7-11 morning and 12-6 afternoon.
+  function parseTime(str, today) {
+    var s = String(str || '').trim().toLowerCase().replace(/\s+/g, '').replace(/\./g, ':').replace(/:$/, '');
+    if (s === 'noon') return 12 * 3600;
+    if (s === 'midnight') return 0;
+    var m = s.match(/^(\d{1,2})(?::?(\d{2}))?(a|p|am|pm|a:m|p:m)?$/);
+    if (!m) return null;
+    var h = +m[1], min = m[2] ? +m[2] : 0, ap = m[3] ? m[3][0] : '';
+    if (min > 59 || h > 23 || (ap && (h < 1 || h > 12))) return null;
+    if (ap) h = h % 12 + (ap === 'p' ? 12 : 0);
+    else if (h >= 1 && h <= 12) {
+      var am = (h % 12) * 3600 + min * 60, pm = am + 12 * 3600;
+      if (today) {
+        var now = chicagoNow().t - 30 * 60;   // a little in the past still counts
+        h = am >= now ? h % 12 : pm >= now ? h % 12 + 12 : h % 12;
+      } else h = h >= 7 && h <= 11 ? h : h % 12 + 12;
+    }
+    return h * 3600 + min * 60;
+  }
+  // "12/19", "12/19/26", "12-19-2026", "2026-12-19", "today", "tomorrow", or
+  // empty (today) -> {y, m, d}, or null.
+  function parseDate(str) {
+    var s = String(str || '').trim().toLowerCase(), n = chicagoNow();
+    var day = function (add) { var t = new Date(Date.UTC(n.y, n.m - 1, n.d + add)); return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() }; };
+    if (!s || s === 'today') return day(0);
+    if (/^(tomorrow|tmrw?|tom)$/.test(s)) return day(1);
+    var y, mo, d, m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+    if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+    else if ((m = s.match(/^(\d{1,2})[-/.](\d{1,2})(?:[-/.](\d{2}|\d{4}))?$/))) {
+      mo = +m[1]; d = +m[2]; y = m[3] ? (m[3].length === 2 ? 2000 + +m[3] : +m[3]) : n.y;
+    } else return null;
+    var t = new Date(Date.UTC(y, mo - 1, d));
+    return t.getUTCMonth() === mo - 1 && t.getUTCDate() === d ? { y: y, m: mo, d: d } : null;
+  }
+  // Reads both boxes into #tr-when, tidies them, and flags what can't be read.
+  function applyWhen() {
+    var date = parseDate($('tr-date').value), n = chicagoNow();
+    var today = date && date.y === n.y && date.m === n.m && date.d === n.d;
+    var t = parseTime($('tr-time').value, today);
+    $('tr-time').setAttribute('aria-invalid', String(t == null));
+    $('tr-date').setAttribute('aria-invalid', String(!date));
+    var err = t == null ? 'Type a time like 11:30 PM or 23:30.' : !date ? 'Type a date like 12/19, or leave it empty for today.' : '';
+    $('tr-when-err').textContent = err;
+    $('tr-when-err').hidden = !err;
+    if (err) { $('tr-when').value = ''; return; }
+    // No date and a time already past today: tomorrow, shown in the date box.
+    var blank = !$('tr-date').value.trim();
+    if (blank && t < n.t - 30 * 60) { date = parseDate('tomorrow'); blank = false; }
+    $('tr-time').value = fmtTime(t);
+    $('tr-date').value = blank ? '' : fmtDate(date.y, date.m, date.d);
+    $('tr-when').value = date.y + '-' + pad(date.m) + '-' + pad(date.d) + 'T' + pad(Math.floor(t / 3600)) + ':' + pad(Math.floor(t % 3600 / 60));
+  }
+
   function fmtTime(s) {
     s = ((s % 86400) + 86400) % 86400;
     var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
@@ -1576,16 +1633,28 @@
       setPoint('from', b, true);
       setPoint('to', a);
     });
+    // "Leave at": typed time first, then date (no picker). Both are checked
+    // and tidied when the box is left or Enter is pressed; #tr-when holds the
+    // result as YYYY-MM-DDTHH:MM for queryMoment().
     $('tr-when-mode').addEventListener('change', function () {
       var at = this.value === 'at';
-      $('tr-when').hidden = !at;
-      if (at && !$('tr-when').value) {
-        var n = chicagoNow();
-        $('tr-when').value = n.y + '-' + pad(n.m) + '-' + pad(n.d) + 'T' + pad(Math.floor(n.t / 3600)) + ':' + pad(Math.floor(n.t % 3600 / 60));
-      }
+      $('tr-at').hidden = !at;
+      if (at) {
+        if (!$('tr-time').value) {
+          var n = chicagoNow();
+          $('tr-time').value = fmtTime(n.t - n.t % 60);
+          $('tr-date').value = fmtDate(n.y, n.m, n.d);
+        }
+        applyWhen();
+        $('tr-time').focus();
+        $('tr-time').select();
+      } else $('tr-when-err').hidden = true;
       render();
     });
-    $('tr-when').addEventListener('change', render);
+    ['tr-time', 'tr-date'].forEach(function (id) {
+      $(id).addEventListener('change', function () { applyWhen(); render(); });
+      $(id).addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); applyWhen(); render(); } });
+    });
     Array.prototype.forEach.call(document.querySelectorAll('.tr-tab'), function (b) {
       b.addEventListener('click', function () {
         state.tab = b.getAttribute('data-tab');

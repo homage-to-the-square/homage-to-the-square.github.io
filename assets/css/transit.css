@@ -48,6 +48,12 @@
 }
 .tr-when { display: flex; gap: 0.4rem; }
 .tr-when select { width: auto; }
+.tr-at { display: flex; gap: 0.4rem; flex: 1; }
+.tr-at[hidden] { display: none; }
+.tr-form .tr-time { width: 6.5em; flex: none; }
+.tr-form .tr-date { flex: 1; min-width: 6.5em; }
+.tr-form input[aria-invalid="true"] { border-color: #c0392b; box-shadow: 0 0 0 1px #c0392b; }
+#tr-when-err { color: #c0392b; }
 .tr-swap {
   font-size: 1rem; line-height: 1; padding: 0.35em 0.5em; margin-bottom: 0.05em;
   border: 1px solid #ccc; border-radius: 6px; background: #f7f7f7; cursor: pointer;

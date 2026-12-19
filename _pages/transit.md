@@ -22,9 +22,14 @@ permalink: /transit/
             <option value="now">Now</option>
             <option value="at">At…</option>
           </select>
-          <input type="datetime-local" id="tr-when" hidden>
+          <span id="tr-at" class="tr-at" hidden>
+            <input type="text" id="tr-time" class="tr-time" inputmode="text" autocomplete="off" spellcheck="false" placeholder="11:30 PM" aria-label="Time (for example 11:30 PM)">
+            <input type="text" id="tr-date" class="tr-date" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="today" aria-label="Date (for example 12/19, or tomorrow; empty for today)">
+          </span>
+          <input type="hidden" id="tr-when">
         </span>
       </label>
+      <p class="tr-hint" id="tr-when-err" role="alert" hidden></p>
       <p class="tr-hint">Tip: click or tap anywhere on the map to start or end a trip there.</p>
     </form>
 
